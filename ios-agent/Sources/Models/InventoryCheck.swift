@@ -56,6 +56,7 @@ enum IOSImportDiagnostics {
         guard let started, enabled else { return }
         let category: String
         if let urlError = error as? URLError { category = "urlError=\(urlError.code.rawValue)" }
+        else if let failure = error as? IOSUploadFailure { category = "step=\(failure.step.germanName) httpStatus=\(failure.status)" }
         else if case let UploadError.http(status) = error { category = "httpStatus=\(status)" }
         else { category = "error=\(String(describing: type(of: error)))" }
         log("\(phase) ERROR elapsed=\(started.duration(to: .now)) \(category)")
@@ -63,24 +64,25 @@ enum IOSImportDiagnostics {
 
     static func response(step: String, response: DAVResponse, expected: String? = nil, decodeError: Error? = nil) {
         let method = response.requestMethod ?? "?"
-        let path = response.requestPath ?? step
         let contentType = response.headers.first { $0.key.lowercased() == "content-type" }?.value ?? "<missing>"
-        var line = "HTTP step=\(step) endpoint=\(path) method=\(method) status=\(response.status) contentType=\(contentType) bytes=\(response.data.count)"
+        var line = "HTTP step=\(step) method=\(method) status=\(response.status) contentType=\(contentType) bytes=\(response.data.count)"
         if let expected { line += " expected=\(expected)" }
         if let decodeError { line += " decodeError=\(String(describing: type(of: decodeError)))" }
         log(line)
-        guard !(200..<300).contains(response.status) || decodeError != nil else { return }
-        guard let object = try? JSONSerialization.jsonObject(with: response.data) as? [String: Any] else {
-            log("HTTP body summary=unavailable")
-            return
+        if response.status >= 400 || decodeError != nil {
+            log("HTTP body summary=\(safeResponseBody(response.data))")
         }
-        let safeKeys = ["error", "message", "code"]
-        let summary = safeKeys.compactMap { key -> String? in
-            guard let value = object[key] as? String else { return nil }
-            let bounded = String(value.prefix(256)).replacingOccurrences(of: "\\n", with: " ")
-            return "\(key)=\(bounded)"
-        }.joined(separator: " ")
-        log(summary.isEmpty ? "HTTP body summary=JSON-without-safe-fields" : "HTTP body summary=\(summary)")
+    }
+
+    private static func safeResponseBody(_ data: Data) -> String {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "<non-JSON>" }
+        let allowed = ["error", "message", "code", "status"]
+        let fields = allowed.compactMap { key -> String? in
+            guard let value = object[key] else { return nil }
+            let text = String(describing: value).replacingOccurrences(of: "\\n", with: " ")
+            return "\(key)=\(String(text.prefix(256)))"
+        }
+        return fields.isEmpty ? "<JSON-without-safe-fields>" : fields.joined(separator: " ")
     }
 
     static func memory(phase: String, asset: String? = nil, job: Int? = nil, readMiB: Double? = nil) {
@@ -141,7 +143,7 @@ struct IOSImportProgressAggregation: Sendable {
 }
 
 enum InventoryCheckError: LocalizedError {
-    case noServerConfiguration, unavailableAsset, invalidSourceIdentifier, authenticationFailed, endpointUnavailable, network, invalidResponse
+    case noServerConfiguration, unavailableAsset, invalidSourceIdentifier, authenticationFailed, endpointUnavailable, network, invalidResponse, unsupportedServerProtocol, inventoryOutcomeUnknown
 
     var errorDescription: String? {
         switch self {
@@ -152,6 +154,8 @@ enum InventoryCheckError: LocalizedError {
         case .endpointUnavailable: "Der APC-Inventar-Endpunkt ist nicht verfügbar. Prüfe, ob die APC-App aktiviert ist."
         case .network: "Der Server ist nicht erreichbar. Prüfe Netzwerk und HTTPS-Adresse."
         case .invalidResponse: "Der Server hat eine ungültige Inventarantwort zurückgegeben."
+        case .unsupportedServerProtocol: String(localized: "Die Nextcloud-App muss aktualisiert werden, um diese Version des Photos Connectors zu verwenden.")
+        case .inventoryOutcomeUnknown: "Das Ergebnis der Inventarabfrage ist noch unklar. Der Import kann sicher fortgesetzt werden."
         }
     }
 }
@@ -214,6 +218,7 @@ struct PersistedImportRun: Codable, Equatable, Sendable, Identifiable {
     var serverRunID: String?
     let assetOrder: [UUID]
     var albumSyncPending: Bool
+    var inventoryPayload: String? = nil
     var id: UUID { localRunID }
     var assets: [PersistedImportAsset]
 }
@@ -259,6 +264,10 @@ actor ImportQueueStore {
             .filter { seen.insert("\($0.account.serverBaseURL)|\($0.account.username)|\($0.sourceID.uuidString)").inserted }
     }
     func save(_ run: PersistedImportRun) throws { upsert(run); try persist() }
+    func updateInventoryPayload(runID: UUID, payload: String) throws {
+        guard let index = document.runs.firstIndex(where: { $0.localRunID == runID }) else { return }
+        var run = document.runs[index]; run.inventoryPayload = payload; run.updatedAt = Date(); upsert(run); try persist()
+    }
     func markAsset(runID: UUID, assetID: UUID, state: ImportAssetState, lastConfirmedStep: String, serverAssetID: String? = nil, uploadID: String? = nil, targetPath: String? = nil) throws {
         guard let runIndex = document.runs.firstIndex(where: { $0.localRunID == runID }), let assetIndex = document.runs[runIndex].assets.firstIndex(where: { $0.queueAssetID == assetID }) else { return }
         var run = document.runs[runIndex]; var asset = run.assets[assetIndex]
@@ -289,6 +298,42 @@ actor ImportQueueStore {
 }
 
 private enum ImportQueueDocumentSchema { static let current = 1 }
+
+private struct PersistedInventoryRequest: Codable, Equatable {
+    let idempotencyKey: UUID
+    let server: String
+    let username: String
+    let sourceID: UUID
+    let payload: String
+    let createdAt: Date
+}
+
+actor InventoryPreviewRequestStore {
+    private let fileURL: URL
+    private var requests: [PersistedInventoryRequest]
+    init(directoryURL: URL? = nil) {
+        let directory = directoryURL ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("ApplePhotosConnector", isDirectory: true)
+        fileURL = directory.appendingPathComponent("inventory-preview-requests-v1.json")
+        requests = (try? JSONDecoder().decode([PersistedInventoryRequest].self, from: Data(contentsOf: fileURL))) ?? []
+    }
+    func prepare(server: String, username: String, sourceID: UUID, payload: String) throws -> UUID {
+        if let existing = requests.first(where: { $0.server == server && $0.username == username && $0.sourceID == sourceID && $0.payload == payload }) {
+            return existing.idempotencyKey
+        }
+        let request = PersistedInventoryRequest(idempotencyKey: UUID(), server: server, username: username, sourceID: sourceID, payload: payload, createdAt: Date())
+        requests.append(request)
+        if requests.count > 32 { requests.removeFirst(requests.count - 32) }
+        try persist()
+        return request.idempotencyKey
+    }
+    func remove(_ key: UUID) throws { requests.removeAll { $0.idempotencyKey == key }; try persist() }
+    private func persist() throws {
+        try FileManager.default.createDirectory(at: fileURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try JSONEncoder().encode(requests).write(to: fileURL, options: .atomic)
+        try FileManager.default.setAttributes([.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication], ofItemAtPath: fileURL.path)
+    }
+}
 
 enum ImportRecoveryAction: Equatable, Sendable {
     case prepare
@@ -544,7 +589,7 @@ enum ImportTransientRequestRetry {
 enum IOSImportTransportFactory {
     static func make(base: (any DAVTransport)? = nil, waitingHandler: (@Sendable (Bool) -> Void)? = nil) -> ImportNetworkTransport {
         let baseTransport = base ?? NetworkTransport(allowsCellularAccess: true, waitsForConnectivity: true, responseDiagnostics: { response in
-            IOSImportDiagnostics.response(step: response.requestPath ?? "network", response: response)
+            IOSImportDiagnostics.response(step: "network-request", response: response)
         })
         return ImportNetworkTransport(base: baseTransport, waitingHandler: waitingHandler)
     }
@@ -1020,39 +1065,136 @@ enum ImportRecoveryCoordinator {
     }
 }
 
+struct IOSInventoryBatchPlan: Sendable {
+    let indices: [Int]
+    let idempotencyKey: UUID
+}
+
+enum IOSInventoryBatching {
+    static func plan(count: Int, maximum: Int = 100) -> [IOSInventoryBatchPlan] {
+        guard maximum > 0 else { return [] }
+        return stride(from: 0, to: count, by: maximum).map { start in
+            IOSInventoryBatchPlan(
+                indices: Array(start..<min(start + maximum, count)),
+                idempotencyKey: UUID())
+        }
+    }
+
+    static func batches<T>(_ items: [T], maximum: Int = 100) -> [[T]] {
+        plan(count: items.count, maximum: maximum).map { $0.indices.map { items[$0] } }
+    }
+}
+
+enum IOSUploadStep: Sendable, Equatable {
+    case prepare
+    case webDAVPut
+    case complete
+
+    var germanName: String {
+        switch self {
+        case .prepare:
+            return "Upload-Vorbereitung"
+        case .webDAVPut:
+            return "WebDAV-Übertragung"
+        case .complete:
+            return "Upload-Abschluss"
+        }
+    }
+}
+
+struct IOSUploadFailure: LocalizedError, Sendable {
+    let step: IOSUploadStep
+    let status: Int
+    var errorDescription: String? { "\(step.germanName) fehlgeschlagen (HTTP \(status))." }
+
+    static func preserving(step: IOSUploadStep, from error: Error) -> Error {
+        if case let UploadError.http(status) = error { return IOSUploadFailure(step: step, status: status) }
+        if case let UploadError.server(serverError) = error { return IOSUploadFailure(step: step, status: serverError.status) }
+        return error
+    }
+}
+
 enum InventoryCheckClient {
-    static func check(connection: ConnectorConnection, source: PhotoSource, assets: [AssetInventory], transport: (any DAVTransport)? = nil) async throws -> InventoryReply {
+    static func checkWithRetry(connection: ConnectorConnection, source: PhotoSource, assets: [AssetInventory], idempotencyKey: UUID, persistedPayload: String? = nil, runID: UUID? = nil, transport: (any DAVTransport)? = nil) async throws -> InventoryReply {
+        do {
+            return try await check(connection: connection, source: source, assets: assets, idempotencyKey: idempotencyKey, persistedPayload: persistedPayload, runID: runID, transport: transport)
+        } catch InventoryCheckError.inventoryOutcomeUnknown {
+            IOSImportDiagnostics.log("inventory retry same-key key=\(idempotencyKey.uuidString.prefix(8)) assets=\(assets.count)")
+            return try await check(connection: connection, source: source, assets: assets, idempotencyKey: idempotencyKey, persistedPayload: persistedPayload, runID: runID, transport: transport)
+        }
+    }
+
+    static func check(connection: ConnectorConnection, source: PhotoSource, assets: [AssetInventory], idempotencyKey: UUID, persistedPayload: String? = nil, runID: UUID? = nil, transport: (any DAVTransport)? = nil) async throws -> InventoryReply {
         guard !assets.isEmpty else { throw InventoryCheckError.invalidResponse }
-        let json = try InventoryJSON.encode(assets, source: source)
-        var request = connection.request(path: ["index.php", "apps", "apple_photos_connector", "api", "v1", "inventory"], method: "POST")
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = Data(json.utf8)
-        let phase = IOSImportDiagnostics.start("asset-inventory")
+        let json: String
+        if let persistedPayload { json = persistedPayload }
+        else { json = try InventoryJSON.encode(assets, source: source) }
         let requestTransport = transport ?? IOSImportTransportFactory.make()
+        let started = IOSImportDiagnostics.start("inventory-status")
+        var statusRequest = connection.request(path: ["index.php", "apps", "apple_photos_connector", "api", "v1", "status"], method: "GET")
+        statusRequest.setValue("application/json", forHTTPHeaderField: "Accept")
+        let statusResponse: DAVResponse
+        do {
+            statusResponse = try await requestTransport.send(statusRequest, file: nil)
+            IOSImportDiagnostics.finish("inventory-status", started: started, detail: "status=\(statusResponse.status)")
+        } catch let error as UploadError {
+            if case let .http(code) = error {
+                if code == 401 || code == 403 { throw InventoryCheckError.authenticationFailed }
+                if code == 404 { throw InventoryCheckError.unsupportedServerProtocol }
+                if code >= 500 { throw InventoryCheckError.endpointUnavailable }
+            }
+            if case .networkUnavailable = error { throw InventoryCheckError.network }
+            throw InventoryCheckError.network
+        } catch {
+            IOSImportDiagnostics.failure("inventory-status", started: started, error: error)
+            throw InventoryCheckError.network
+        }
+        guard (200..<300).contains(statusResponse.status) else {
+            if statusResponse.status == 401 || statusResponse.status == 403 { throw InventoryCheckError.authenticationFailed }
+            if statusResponse.status >= 500 { throw InventoryCheckError.endpointUnavailable }
+            if statusResponse.status == 404 { throw InventoryCheckError.unsupportedServerProtocol }
+            throw InventoryCheckError.network
+        }
+        guard let capabilities = try? JSONDecoder().decode(APCStatusResponse.self, from: statusResponse.data),
+              capabilities.supportsIdempotentInventory else { throw InventoryCheckError.unsupportedServerProtocol }
+
+        let requestBytes = Data(json.utf8)
+        var request = connection.request(path: ["index.php", "apps", "apple_photos_connector", "api", "v2", "inventory"], method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(idempotencyKey.uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key")
+        request.httpBody = requestBytes
+        let phase = IOSImportDiagnostics.start("asset-inventory")
+        IOSImportDiagnostics.log("inventory.request selectedAssets=\(assets.count) requestBytes=\(requestBytes.count) run=\(String((runID ?? idempotencyKey).uuidString.prefix(8)))")
         let response: DAVResponse
-        do { response = try await requestTransport.send(request, file: nil); IOSImportDiagnostics.response(step: "inventory", response: response, expected: "InventoryReply"); IOSImportDiagnostics.finish("asset-inventory", started: phase, detail: "status=\(response.status)") }
+        do { response = try await requestTransport.send(request, file: nil); IOSImportDiagnostics.response(step: "inventory-v2", response: response, expected: "InventoryReply"); IOSImportDiagnostics.finish("asset-inventory", started: phase, detail: "status=\(response.status) selectedAssets=\(assets.count) requestBytes=\(requestBytes.count) run=\(String((runID ?? idempotencyKey).uuidString.prefix(8)))") }
         catch let error {
             IOSImportDiagnostics.failure("asset-inventory", started: phase, error: error)
             if case let UploadError.http(status) = error {
             if status == 401 || status == 403 { throw InventoryCheckError.authenticationFailed }
-            if status == 404 { throw InventoryCheckError.endpointUnavailable }
-            if status >= 500 { throw InventoryCheckError.endpointUnavailable }
+            if status == 404 { throw InventoryCheckError.unsupportedServerProtocol }
+            if status == 408 || status >= 500 { throw InventoryCheckError.inventoryOutcomeUnknown }
             throw InventoryCheckError.invalidResponse
+            }
+            if case UploadError.networkUnavailable = error { throw InventoryCheckError.inventoryOutcomeUnknown }
+            if let urlError = error as? URLError, ImportNetworkTransport.isTransientConnectivityError(urlError) {
+                throw InventoryCheckError.inventoryOutcomeUnknown
             }
             throw InventoryCheckError.network
         }
-        Self.logInventoryResponse(response)
-        guard (200..<300).contains(response.status) else { throw InventoryCheckError.invalidResponse }
+        guard (200..<300).contains(response.status) else {
+            if response.status == 401 || response.status == 403 { throw InventoryCheckError.authenticationFailed }
+            if response.status == 404 { throw InventoryCheckError.unsupportedServerProtocol }
+            if response.status == 408 || response.status >= 500 { throw InventoryCheckError.inventoryOutcomeUnknown }
+            throw InventoryCheckError.invalidResponse
+        }
         let decoded: InventoryReply
         do {
             decoded = try JSONDecoder().decode(InventoryReply.self, from: response.data)
         } catch let error as DecodingError {
             IOSImportDiagnostics.response(step: "inventory", response: response, expected: "InventoryReply", decodeError: error)
-            IOSImportDiagnostics.log(Self.decodingDiagnostic(error))
             throw InventoryCheckError.invalidResponse
         } catch {
             IOSImportDiagnostics.response(step: "inventory", response: response, expected: "InventoryReply", decodeError: error)
-            IOSImportDiagnostics.log("Inventory decoding failed error=\(String(describing: type(of: error)))")
             throw InventoryCheckError.invalidResponse
         }
         let responseNew = decoded.assets.filter { $0.state == .new }.count
@@ -1081,31 +1223,6 @@ enum InventoryCheckClient {
         return decoded
     }
 
-    static func logInventoryResponse(_ response: DAVResponse) {
-        let contentType = response.headers.first { $0.key.lowercased() == "content-type" }?.value ?? "<missing>"
-        IOSImportDiagnostics.log("Inventory HTTP \(response.status) Content-Type: \(contentType) Response bytes: \(response.data.count)")
-        if !(200..<300).contains(response.status) { logServerError(response.data, contentType: contentType) }
-    }
-
-    private static func logServerError(_ data: Data, contentType: String) {
-        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            IOSImportDiagnostics.log("error body decoding failed Content-Type: \(contentType) Response bytes: \(data.count)")
-            return
-        }
-        if let error = object["error"] as? String { IOSImportDiagnostics.log("Server error: \(error)") }
-        else { IOSImportDiagnostics.log("error body decoding failed Content-Type: \(contentType) Response bytes: \(data.count)") }
-        if let runId = object["runId"] as? String { IOSImportDiagnostics.log("Inventory server runIdPrefix=\(runId.prefix(8))") }
-    }
-
-    private static func decodingDiagnostic(_ error: DecodingError) -> String {
-        switch error {
-        case .typeMismatch(_, let context): return "Inventory decoding failed typeMismatch codingPath=\(context.codingPath.map(\.stringValue).joined(separator: ".")) debugDescription=\(context.debugDescription)"
-        case .valueNotFound(_, let context): return "Inventory decoding failed valueNotFound codingPath=\(context.codingPath.map(\.stringValue).joined(separator: ".")) debugDescription=\(context.debugDescription)"
-        case .keyNotFound(let key, let context): return "Inventory decoding failed keyNotFound codingPath=\((context.codingPath + [key]).map(\.stringValue).joined(separator: ".")) debugDescription=\(context.debugDescription)"
-        case .dataCorrupted(let context): return "Inventory decoding failed dataCorrupted codingPath=\(context.codingPath.map(\.stringValue).joined(separator: ".")) debugDescription=\(context.debugDescription)"
-        @unknown default: return "Inventory decoding failed unknown"
-        }
-    }
 }
 
 enum IOSUploadPath {
@@ -1152,6 +1269,7 @@ struct IOSAssetJobScheduler {
         let result: Result?
         let errorDescription: String?
         let isTransientConnectivity: Bool
+        let isFatalServerError: Bool
     }
 
     static func run<Result: Sendable>(count: Int, maxConcurrent: Int = 2, operation: @escaping @Sendable (Int) async throws -> Result) async throws -> [Result] {
@@ -1187,25 +1305,31 @@ struct IOSAssetJobScheduler {
             func launch(_ index: Int) {
                 group.addTask {
                     do {
-                        return CollectedResult(index: index, result: try await operation(index), errorDescription: nil, isTransientConnectivity: false)
+                        return CollectedResult(index: index, result: try await operation(index), errorDescription: nil, isTransientConnectivity: false, isFatalServerError: false)
                     } catch is CancellationError {
                         throw CancellationError()
                     } catch {
                         let isTransient: Bool
                         if let uploadError = error as? UploadError, case .networkUnavailable = uploadError { isTransient = true }
                         else { isTransient = false }
-                        return CollectedResult(index: index, result: nil, errorDescription: String(describing: error), isTransientConnectivity: isTransient)
+                        let fatal: Bool
+                        if let failure = error as? IOSUploadFailure { fatal = failure.status >= 500 }
+                        else if case let UploadError.http(status) = error { fatal = status >= 500 }
+                        else { fatal = false }
+                        return CollectedResult(index: index, result: nil, errorDescription: error.localizedDescription, isTransientConnectivity: isTransient, isFatalServerError: fatal)
                     }
                 }
                 running += 1
             }
+            var stopLaunching = false
             while next < count && running < maxConcurrent { launch(next); next += 1 }
             while running > 0 {
                 try Task.checkCancellation()
                 guard let result = try await group.next() else { break }
                 results.append(result)
                 running -= 1
-                if next < count { launch(next); next += 1 }
+                if result.isFatalServerError { stopLaunching = true }
+                if !stopLaunching, next < count { launch(next); next += 1 }
             }
             return results.sorted { $0.index < $1.index }
         }
@@ -1402,12 +1526,17 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                         mediaType: asset.mediaType, filenameHint: asset.filename, captureDate: asset.creationDate, state: .queued, serverAssetID: nil, uploadID: nil,
                         targetPath: nil, expectedBytes: nil, expectedSHA256: nil, lastConfirmedStep: "selected", retryCount: 0, lastErrorCode: nil)
                 }
-                let persistedRun = PersistedImportRun(schemaVersion: PersistedImportRun.currentSchemaVersion, localRunID: runID,
+                let inventoryPayload = try resumeRun?.inventoryPayload ?? InventoryJSON.encode(assets, source: source)
+                var persistedRun = PersistedImportRun(schemaVersion: PersistedImportRun.currentSchemaVersion, localRunID: runID,
                     account: ImportAccountReference(serverBaseURL: connection.base.absoluteString, username: connection.user), sourceID: source.sourceId,
                     createdAt: Date(), updatedAt: Date(), state: .assetProcessing, serverRunID: nil, assetOrder: persistedAssets.map(\.queueAssetID),
-                    albumSyncPending: false, assets: persistedAssets)
+                    albumSyncPending: false, inventoryPayload: inventoryPayload, assets: persistedAssets)
                 if resumeRun == nil { try await queueStore.save(persistedRun) }
-                else { try await queueStore.markRun(runID: runID, state: .assetProcessing, albumSyncPending: false) }
+                else {
+                    if resumeRun?.inventoryPayload == nil { try await queueStore.updateInventoryPayload(runID: runID, payload: inventoryPayload) }
+                    try await queueStore.markRun(runID: runID, state: .assetProcessing, albumSyncPending: false)
+                }
+                persistedRun.inventoryPayload = inventoryPayload
                 activeRunID = runID
                 if let resumeRun, (resumeRun.state == .assetsComplete || resumeRun.state == .albumSyncPending) {
                     try await queueStore.markRun(runID: runID, state: .albumSyncPending, albumSyncPending: true)
@@ -1418,17 +1547,29 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                     self.finish()
                     return
                 }
-                let reply = try await InventoryCheckClient.check(connection: connection, source: source, assets: assets, transport: importTransport)
-                try await queueStore.markRun(runID: runID, state: .assetProcessing, serverRunID: reply.runId)
-                for (index, entry) in reply.assets.enumerated() where persistedAssets.indices.contains(index) {
-                    guard let state = Self.resumeInventoryState(localState: persistedAssets[index].state, serverState: entry.state) else { continue }
-                    try await queueStore.markAsset(runID: runID, assetID: persistedAssets[index].queueAssetID,
-                        state: state,
-                        lastConfirmedStep: entry.state == .known ? "inventory-known" : "inventory-ticket",
-                        serverAssetID: entry.upload?.assetId, uploadID: entry.upload?.uploadId)
-                }
                 self.setPhase(.uploading)
-                try await self.runAssetJobs(selection: selection, assets: assets, reply: reply, library: library, connection: connection, source: source, targetRoot: targetRootSnapshot, transport: importTransport, folderCoordinator: folderCoordinator, runID: runID, persistedAssets: persistedAssets)
+                for batch in IOSInventoryBatching.plan(count: assets.count) {
+                    let indexBatch = batch.indices
+                    guard generation == stateGeneration, !isCancelling, activeRunID == runID else { throw CancellationError() }
+                    let batchSelection = indexBatch.map { selection[$0] }
+                    let batchAssets = indexBatch.map { assets[$0] }
+                    let batchPersistedAssets = indexBatch.map { persistedAssets[$0] }
+                    let batchPayload = try InventoryJSON.encode(batchAssets, source: source)
+                    let batchKey = batch.idempotencyKey
+                    IOSImportDiagnostics.log("inventory-batch index=\((indexBatch.first ?? 0) / 100 + 1) assets=\(batchAssets.count) key=\(batchKey.uuidString.prefix(8))")
+                    let reply = try await InventoryCheckClient.checkWithRetry(connection: connection, source: source, assets: batchAssets,
+                        idempotencyKey: batchKey, persistedPayload: batchPayload, runID: runID, transport: importTransport)
+                    guard generation == stateGeneration, !isCancelling, activeRunID == runID else { throw CancellationError() }
+                    try await queueStore.markRun(runID: runID, state: .assetProcessing, serverRunID: reply.runId)
+                    for (batchIndex, entry) in reply.assets.enumerated() where batchPersistedAssets.indices.contains(batchIndex) {
+                        guard let state = Self.resumeInventoryState(localState: batchPersistedAssets[batchIndex].state, serverState: entry.state) else { continue }
+                        try await queueStore.markAsset(runID: runID, assetID: batchPersistedAssets[batchIndex].queueAssetID,
+                            state: state,
+                            lastConfirmedStep: entry.state == .known ? "inventory-known" : "inventory-ticket",
+                            serverAssetID: entry.upload?.assetId, uploadID: entry.upload?.uploadId)
+                    }
+                    try await self.runAssetJobs(selection: batchSelection, assets: batchAssets, reply: reply, library: library, connection: connection, source: source, targetRoot: targetRootSnapshot, transport: importTransport, folderCoordinator: folderCoordinator, runID: runID, persistedAssets: batchPersistedAssets)
+                }
                 try await queueStore.markRun(runID: runID, state: .assetsComplete, albumSyncPending: true)
                 self.setPhase(.completing)
                 let albumBuild = IOSImportDiagnostics.start("album-inventory-build")
@@ -1459,6 +1600,15 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                 await self.reconcileBackgroundTasks()
                 self.phase = .interrupted
                 IOSImportDiagnostics.log("import connectivity lost; queue retained for recovery")
+            } catch InventoryCheckError.inventoryOutcomeUnknown {
+                guard generation == stateGeneration, !isCancelling else { return }
+                self.failure = nil
+                if let runID = self.activeRunID {
+                    try? await self.queueStore.markRun(runID: runID, state: .assetProcessing, albumSyncPending: false)
+                    if let savedRun = await self.queueStore.run(localRunID: runID) { self.restoreMetrics(from: savedRun) }
+                }
+                self.phase = .interrupted
+                IOSImportDiagnostics.log("inventory outcome unknown; persistent idempotent request retained for resume")
             } catch is CancellationError { IOSImportDiagnostics.memory(phase: "import-task-cancelled"); self.cancelled() }
             catch { self.failed(error.localizedDescription) }
         }
@@ -1493,7 +1643,10 @@ final class IOSForegroundImportCoordinator: ObservableObject {
             if let result = outcome.result {
                 self.apply(result.1, job: outcome.index, filename: assets[outcome.index].filename ?? selection[outcome.index].asset.localIdentifier)
             } else {
-                let message = outcome.errorDescription ?? "Asset-Import fehlgeschlagen."
+                var message = outcome.errorDescription ?? "Asset-Import fehlgeschlagen."
+                if outcome.isFatalServerError {
+                    message += " Andere bereits laufende Übertragungen werden noch beendet; der Import wird anschließend angehalten."
+                }
                 if outcome.isTransientConnectivity {
                     try await queueStore.markAsset(runID: runID, assetID: persistedAssets[outcome.index].queueAssetID, state: .needsReconcile, lastConfirmedStep: "connectivity-lost")
                 } else {
@@ -1550,7 +1703,8 @@ final class IOSForegroundImportCoordinator: ObservableObject {
         let date = selected.creationDate
         guard let uploadPath = IOSUploadPath.folder(base: targetRoot, date: date) else { throw UploadError.invalidConfiguration }
         let folder = uploadPath.folder
-        let provider = IOSUploadTargets(connection: connection, transport: transport, source: source.sourceId.uuidString.lowercased(), runId: reply.runId, uploadId: ticket.uploadId, folder: folder)
+        let diagnosticName = asset.filename ?? selected.asset.localIdentifier
+        let provider = IOSUploadTargets(connection: connection, transport: transport, source: source.sourceId.uuidString.lowercased(), runId: reply.runId, uploadId: ticket.uploadId, folder: folder, diagnosticContext: "asset=\(queueAssetID.uuidString.prefix(8)) filename=\(String(diagnosticName.prefix(120)))")
         IOSImportDiagnostics.memory(phase: "prepare-start", asset: queueAssetID.uuidString, job: index + 1)
         let putPhase = IOSImportDiagnostics.start("asset-job[\(index + 1)] webdav-transfer")
         try await queueStore.markAsset(runID: runID, assetID: queueAssetID, state: .needsReconcile, lastConfirmedStep: "remote-state-unknown")
@@ -1566,7 +1720,11 @@ final class IOSForegroundImportCoordinator: ObservableObject {
             case .end: IOSImportDiagnostics.memory(phase: "sha256-read-end", asset: queueAssetID.uuidString, job: index + 1)
             }
         }, contentIdentity: identity); IOSImportDiagnostics.memory(phase: "prepare-end", asset: queueAssetID.uuidString, job: index + 1); IOSImportDiagnostics.finish("asset-job[\(index + 1)] webdav-transfer", started: putPhase, detail: "bytes=\(identity.bytes)") }
-        catch { IOSImportDiagnostics.failure("asset-job[\(index + 1)] webdav-transfer", started: putPhase, error: error); throw error }
+        catch {
+            IOSImportDiagnostics.failure("asset-job[\(index + 1)] webdav-transfer", started: putPhase, error: error)
+            if case let UploadError.http(status) = error { throw IOSUploadFailure(step: .webDAVPut, status: status) }
+            throw error
+        }
         if target.state == "contentAlreadyPresent" { try await queueStore.markAsset(runID: runID, assetID: queueAssetID, state: .completed, lastConfirmedStep: "content-reconciled", targetPath: target.path); await backgroundTransport.cleanup(deleteFile: true); self.markReconciled(); return .reconciled }
         pendingCompletion.insert(index)
         transferProgress.remove(job: index)
@@ -1670,23 +1828,29 @@ final class IOSForegroundImportCoordinator: ObservableObject {
 
 private struct IOSUploadTargets: UploadTargetProvider {
     let connection: ConnectorConnection; let transport: any DAVTransport
-    let source: String; let runId: String; let uploadId: String; let folder: String
+    let source: String; let runId: String; let uploadId: String; let folder: String; let diagnosticContext: String
     func prepare(identity: ContentIdentity) async throws -> UploadTarget {
         let data: [String: Any] = ["sourceId": source, "runId": runId, "uploadId": uploadId, "bytes": identity.bytes, "sha256": identity.sha256, "folder": folder]
-        return try await IOSUploadHTTP.request(connection: connection, transport: transport, endpoint: "uploads/prepare", body: data)
+        return try await IOSUploadHTTP.request(connection: connection, transport: transport, endpoint: "uploads/prepare", body: data, context: diagnosticContext)
     }
 }
 
-private enum IOSUploadHTTP {
-    static func request(connection: ConnectorConnection, transport: any DAVTransport, endpoint: String, body: [String: Any]) async throws -> UploadTarget {
+enum IOSUploadHTTP {
+    static func request(connection: ConnectorConnection, transport: any DAVTransport, endpoint: String, body: [String: Any], context: String = "") async throws -> UploadTarget {
         var request = connection.request(path: ["index.php", "apps", "apple_photos_connector", "api", "v1"] + endpoint.split(separator: "/").map(String.init), method: "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
         let phase = IOSImportDiagnostics.start(endpoint)
         let response: DAVResponse
-        do { response = try await transport.send(request, file: nil); IOSImportDiagnostics.response(step: endpoint, response: response, expected: "UploadTarget"); IOSImportDiagnostics.finish(endpoint, started: phase, detail: "status=\(response.status)") }
-        catch { IOSImportDiagnostics.failure(endpoint, started: phase, error: error); throw error }
-        guard (200..<300).contains(response.status) else { throw UploadError.http(response.status) }
+        do { response = try await transport.send(request, file: nil); IOSImportDiagnostics.response(step: endpoint, response: response, expected: "UploadTarget"); IOSImportDiagnostics.finish(endpoint, started: phase, detail: "status=\(response.status) \(context)") }
+        catch {
+            IOSImportDiagnostics.failure(endpoint, started: phase, error: error)
+            throw IOSUploadFailure.preserving(step: .prepare, from: error)
+        }
+        guard (200..<300).contains(response.status) else {
+            IOSImportDiagnostics.log("HTTP failure step=\(endpoint) status=\(response.status) responseBytes=\(response.data.count) responseBody=\(safeResponseBody(response.data)) \(context)")
+            throw IOSUploadFailure(step: .prepare, status: response.status)
+        }
         do { return try JSONDecoder().decode(UploadTarget.self, from: response.data) }
         catch { IOSImportDiagnostics.response(step: endpoint, response: response, expected: "UploadTarget", decodeError: error); throw error }
     }
@@ -1698,7 +1862,25 @@ private enum IOSUploadHTTP {
         let phase = IOSImportDiagnostics.start("uploads/complete \(correlation)")
         let response: DAVResponse
         do { response = try await transport.send(request, file: nil, kind: .longRunningVerification, progress: nil); IOSImportDiagnostics.response(step: "uploads/complete", response: response); IOSImportDiagnostics.finish("uploads/complete", started: phase, detail: "status=\(response.status)") }
-        catch { IOSImportDiagnostics.failure("uploads/complete", started: phase, error: error); throw error }
-        guard (200..<300).contains(response.status) else { throw UploadError.http(response.status) }
+        catch {
+            IOSImportDiagnostics.failure("uploads/complete", started: phase, error: error)
+            throw IOSUploadFailure.preserving(step: .complete, from: error)
+        }
+        guard (200..<300).contains(response.status) else {
+            IOSImportDiagnostics.log("HTTP failure step=uploads/complete status=\(response.status) responseBytes=\(response.data.count) responseBody=\(safeResponseBody(response.data))")
+            throw IOSUploadFailure(step: .complete, status: response.status)
+        }
     }
+
+    private static func safeResponseBody(_ data: Data) -> String {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return "<non-JSON>" }
+        let allowed = ["error", "message", "code", "status"]
+        let fields = allowed.compactMap { key -> String? in
+            guard let value = object[key] else { return nil }
+            let text = String(describing: value).replacingOccurrences(of: "\\n", with: " ")
+            return "\(key)=\(String(text.prefix(256)))"
+        }
+        return fields.isEmpty ? "<JSON-without-safe-fields>" : fields.joined(separator: " ")
+    }
+
 }

@@ -3,7 +3,7 @@ import InventoryCore
 
 struct UploadFailure: Error, Sendable, Equatable {
     enum Stage: String, Sendable { case inventory, export, preparation, folder, target, put, completion, receipt }
-    enum Category: String, Sendable { case timeout, network, authorization, notFound, tooLarge, storageFull, server, http, source, filesystem, response, unknown }
+    enum Category: String, Sendable { case timeout, network, authorization, notFound, tooLarge, storageFull, server, http, source, filesystem, response, protocolUnsupported, inventoryOutcomeUnknown, unknown }
     let stage: Stage
     let category: Category
     let httpStatus: Int?
@@ -19,7 +19,9 @@ struct UploadFailure: Error, Sendable, Equatable {
         default: status = nil
         }
         let category: Category
-        if let status {
+        if case UploadError.unsupportedServerProtocol = error { category = .protocolUnsupported }
+        else if case UploadError.inventoryOutcomeUnknown = error { category = .inventoryOutcomeUnknown }
+        else if let status {
             switch status {
             case 401, 403: category = .authorization
             case 404: category = .notFound
@@ -53,6 +55,8 @@ struct UploadFailure: Error, Sendable, Equatable {
         case .source: key = "uploadFailureSource"
         case .filesystem: key = "uploadFailureFilesystem"
         case .response: key = "uploadFailureResponse"
+        case .protocolUnsupported: key = "inventoryProtocolUpdateRequired"
+        case .inventoryOutcomeUnknown: key = "inventoryOutcomeUnknown"
         case .unknown: key = stage == .inventory ? "inventoryFailureUnknown" : "uploadFailureUnknown"
         }
         let message = category == .http ? L10n.format(key, httpStatus ?? 0) : L10n.text(key)

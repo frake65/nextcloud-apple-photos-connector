@@ -1,6 +1,19 @@
 <?php
 declare(strict_types=1);
 // Minimal OCP compatibility surface for standalone SQLite tests, NOT a Nextcloud runtime.
+namespace Psr\Log {
+    interface LoggerInterface {
+        public function emergency(string $message, array $context = []): void;
+        public function alert(string $message, array $context = []): void;
+        public function critical(string $message, array $context = []): void;
+        public function error(string $message, array $context = []): void;
+        public function warning(string $message, array $context = []): void;
+        public function notice(string $message, array $context = []): void;
+        public function info(string $message, array $context = []): void;
+        public function debug(string $message, array $context = []): void;
+        public function log($level, string $message, array $context = []): void;
+    }
+}
 namespace OCP {
     interface IDBConnection {}
     interface IRequest {
@@ -44,6 +57,7 @@ namespace OCP\Migration {
 namespace OCP\Files {
     interface IRootFolder {}
     interface File {}
+    class NotFoundException extends \RuntimeException {}
 }
 namespace OCA\Photos\Album {
     class AlbumInfo {

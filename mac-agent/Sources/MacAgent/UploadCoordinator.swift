@@ -84,18 +84,26 @@ actor UploadCoordinator {
         let sourceId: String
         let runId: String
         let uploadId: String
+        let assetId: String
         let folder: String
         let connection: ConnectorConnection
         let debug: (@Sendable (String) -> Void)?
         func prepare(identity: ContentIdentity) async throws -> UploadTarget {
             debug?("upload.prepare.start")
+            UploadDiagnostics.trace(action: "prepare.begin", runID: runId, uploadID: uploadId, assetID: assetId)
             do {
                 let data = try await owner.post(["sourceId": sourceId, "runId": runId, "uploadId": uploadId,
                                             "bytes": identity.bytes, "sha256": identity.sha256, "folder": folder], endpoint: "uploads/prepare", connection: connection)
                 debug?("Response uploads/prepare · responseBytes=\(data.count)")
+                UploadDiagnostics.trace(action: "prepare.end", runID: runId, uploadID: uploadId, assetID: assetId, http: 200, code: nil)
                 return try JSONDecoder().decode(UploadTarget.self, from: data)
             } catch is CancellationError { throw CancellationError() }
-            catch { throw UploadFailure.capture(error, stage: .target) }
+            catch {
+                let details = UploadCoordinator.serverErrorDetails(error)
+                UploadDiagnostics.trace(action: "prepare.end", runID: runId, uploadID: uploadId, assetID: assetId,
+                                        http: details.status, code: details.code)
+                throw UploadFailure.capture(error, stage: .target)
+            }
         }
     }
     struct InventoryReply: Decodable {
@@ -113,6 +121,7 @@ actor UploadCoordinator {
         let sourceId: String
         let runId: String
         let uploadId: String
+        let assetId: String?
         let path: String
     }
     enum RunError: Error { case alreadyRunning }
@@ -121,16 +130,25 @@ actor UploadCoordinator {
     private let exporter: any PhotoOriginalExporting
     private let transport: any DAVTransport
     private let receiptURL: URL
+    private let inventoryAttemptStore: InventoryAttemptStore
 
     private func debugLog(_ message: String) { debugSink?(message) }
     private var debugSink: (@Sendable (String) -> Void)?
-    init(exporter: any PhotoOriginalExporting = PhotoOriginalExporter(), transport: any DAVTransport = NetworkTransport(), gate: SettingsWorkGate = .shared, receiptURL: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Apple Photos Connector/upload-receipts.json")) {
+    init(exporter: any PhotoOriginalExporting = PhotoOriginalExporter(), transport: any DAVTransport = NetworkTransport(), gate: SettingsWorkGate = .shared, receiptURL: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Apple Photos Connector/upload-receipts.json"), inventoryAttemptStore: InventoryAttemptStore = InventoryAttemptStore()) {
         self.receiptURL = receiptURL
+        self.inventoryAttemptStore = inventoryAttemptStore
         self.gate = gate
         self.exporter = exporter
         self.transport = transport
     }
-    private func post(_ body: [String: Any], endpoint: String, connection: ConnectorConnection) async throws -> Data {
+    private struct UploadTraceContext: Sendable {
+        let runID: String
+        let uploadID: String
+        let assetID: String
+    }
+
+    private func post(_ body: [String: Any], endpoint: String, connection: ConnectorConnection,
+                      trace: UploadTraceContext? = nil) async throws -> Data {
         var request = connection.request(path: ["index.php", "apps", "apple_photos_connector", "api", "v1"] + endpoint.split(separator: "/").map(String.init), method: "POST")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -163,6 +181,11 @@ actor UploadCoordinator {
                 }
                 debugLog("inventory.request.error category=network")
             }
+            if let trace {
+                let details = Self.serverErrorDetails(error)
+                UploadDiagnostics.trace(action: Self.traceEndAction(for: endpoint), runID: trace.runID, uploadID: trace.uploadID,
+                                        assetID: trace.assetID, http: details.status, code: details.code)
+            }
             throw error
         }
         debugLog("Response POST · endpoint=/\(endpoint) · status=\(response.status) · responseBytes=\(response.data.count)")
@@ -186,15 +209,78 @@ actor UploadCoordinator {
                ["invalid_folder", "content_changed", "invalid_ticket", "target_conflict", "invalid_request", "unknown"].contains(code) {
                 debugLog("upload.prepare.error=\(code)")
             }
-            let detail = String(data: response.data, encoding: .utf8) ?? "<non-UTF8 response>"
-            debugLog("Response error · endpoint=/\(endpoint) · body=\(detail)")
+            debugLog("Response error · endpoint=/\(endpoint) · responseBytes=\(response.data.count)")
             if endpoint == "uploads/complete" { debugLog("upload.complete.error category=http") }
             let object = (try? JSONDecoder().decode(ServerErrorBody.self, from: response.data))
+            if let trace {
+                UploadDiagnostics.trace(action: Self.traceEndAction(for: endpoint), runID: trace.runID, uploadID: trace.uploadID,
+                                        assetID: trace.assetID, http: response.status, code: object?.code)
+            }
             throw UploadError.server(ServerErrorInfo(status: response.status, message: object?.error, code: object?.code, runId: object?.runId))
+        }
+        if let trace {
+            UploadDiagnostics.trace(action: Self.traceEndAction(for: endpoint), runID: trace.runID, uploadID: trace.uploadID,
+                                    assetID: trace.assetID, http: response.status, code: nil)
         }
         if endpoint == "uploads/complete" { debugLog("upload.complete.http.success") }
         return response.data
         }
+    }
+
+    private func requireInventoryProtocolV2(connection: ConnectorConnection) async throws {
+        var request = connection.request(path: ["index.php", "apps", "apple_photos_connector", "api", "v1", "status"], method: "GET")
+        request.setValue("application/json", forHTTPHeaderField: "Accept")
+        let response: DAVResponse
+        do { response = try await transport.send(request, file: nil) }
+        catch let error as UploadError {
+            guard case let .http(status) = error else { throw error }
+            if status == 401 || status == 403 { throw UploadError.http(status) }
+            if status == 404 { throw UploadError.unsupportedServerProtocol }
+            throw error
+        } catch { throw error }
+        guard (200..<300).contains(response.status) else {
+            if response.status == 401 || response.status == 403 { throw UploadError.http(response.status) }
+            if response.status == 404 { throw UploadError.unsupportedServerProtocol }
+            throw UploadError.http(response.status)
+        }
+        guard let status = try? JSONDecoder().decode(APCStatusResponse.self, from: response.data), status.supportsIdempotentInventory else {
+            throw UploadError.unsupportedServerProtocol
+        }
+    }
+
+    private func postInventoryV2(_ attempt: PersistedInventoryAttempt, connection: ConnectorConnection, assetCount: Int) async throws -> Data {
+        var request = connection.request(path: ["index.php", "apps", "apple_photos_connector", "api", "v2", "inventory"], method: "POST")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(attempt.idempotencyKey.uuidString.lowercased(), forHTTPHeaderField: "Idempotency-Key")
+        request.httpBody = attempt.payload
+        let runPrefix = String(attempt.idempotencyKey.uuidString.prefix(8))
+        let started = ContinuousClock.now
+        let payload = (try? JSONSerialization.jsonObject(with: attempt.payload) as? [String: Any])
+        let actualCount = (payload?["assets"] as? [[String: Any]])?.count ?? assetCount
+        debugLog("inventory.v2.request.start assets=\(actualCount) bytes=\(attempt.payload.count) run=\(runPrefix)")
+        UploadDiagnostics.log("inventory.v2.request.begin", bytes: Int64(attempt.payload.count), count: actualCount)
+        do {
+            let response = try await transport.send(request, file: nil)
+            guard (200..<300).contains(response.status) else {
+                if response.status == 408 || response.status >= 500 { throw UploadError.inventoryOutcomeUnknown }
+                throw UploadError.http(response.status)
+            }
+            try await inventoryAttemptStore.saveResponse(response.data, for: attempt.idempotencyKey)
+            debugLog("inventory.v2.request.end status=\(response.status) duration=\(started.duration(to: .now)) responseBytes=\(response.data.count) run=\(runPrefix)")
+            UploadDiagnostics.log("inventory.v2.response.end", bytes: Int64(response.data.count), status: response.status)
+            return response.data
+        } catch let UploadError.http(status) where status == 408 || status >= 500 {
+            debugLog("inventory.v2.request.unknown status=\(status) duration=\(started.duration(to: .now)) run=\(runPrefix)")
+            throw UploadError.inventoryOutcomeUnknown
+        } catch let error as URLError where Self.isTransientConnectivity(error) {
+            debugLog("inventory.v2.request.unknown category=transport duration=\(started.duration(to: .now)) run=\(runPrefix)")
+            throw UploadError.inventoryOutcomeUnknown
+        } catch is CancellationError { throw CancellationError() }
+        catch { throw error }
+    }
+
+    private static func isTransientConnectivity(_ error: URLError) -> Bool {
+        [.notConnectedToInternet, .networkConnectionLost, .timedOut, .cannotConnectToHost, .dnsLookupFailed].contains(error.code)
     }
 
     private struct ServerErrorBody: Decodable { let error: String?; let code: String?; let runId: String? }
@@ -204,8 +290,11 @@ actor UploadCoordinator {
         try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: receiptURL.path)
     }
     private func confirm(_ receipt: Receipt, connection: ConnectorConnection) async throws {
+        UploadDiagnostics.trace(action: "complete.begin", runID: receipt.runId, uploadID: receipt.uploadId,
+                                assetID: receipt.assetId ?? "none", result: "uploaded")
         _ = try await post(["sourceId": receipt.sourceId, "runId": receipt.runId, "uploadId": receipt.uploadId,
-                           "status": "uploaded", "path": receipt.path], endpoint: "uploads/complete", connection: connection)
+                           "status": "uploaded", "path": receipt.path], endpoint: "uploads/complete", connection: connection,
+                           trace: UploadTraceContext(runID: receipt.runId, uploadID: receipt.uploadId, assetID: receipt.assetId ?? "none"))
     }
 
     private func uploadAsset(index: Int, entry: InventoryReply.Entry, assetsData: Data, sourceId: String,
@@ -240,14 +329,24 @@ actor UploadCoordinator {
             let month = calendar.component(.month, from: resolution.date)
             let baseFolder = targetRoot
             let targets = Targets(owner: self, sourceId: sourceId.lowercased(), runId: runId, uploadId: entry.upload!.uploadId,
+                                  assetId: entry.upload!.assetId,
                                   folder: "\(baseFolder)/\(String(format: "%04d", year))/\(String(format: "%02d", month))",
                                   connection: connection, debug: debug)
             try await gate.checkpoint()
             try Task.checkCancellation()
             let uploadDebug: (@Sendable (String) -> Void)? = { message in
                 debug?(message)
-                if message == "upload.put.start" { UploadDiagnostics.log("webdav-put.begin") }
-                if message.hasPrefix("upload.put.status=") { UploadDiagnostics.log("webdav-put.end") }
+                if message == "upload.put.start" {
+                    UploadDiagnostics.log("webdav-put.begin")
+                    UploadDiagnostics.trace(action: "transfer.begin", runID: runId, uploadID: entry.upload!.uploadId, assetID: entry.upload!.assetId)
+                }
+                if message.hasPrefix("upload.put.status=") {
+                    UploadDiagnostics.log("webdav-put.end")
+                    let statusText = String(message.dropFirst("upload.put.status=".count))
+                    let status = Int(statusText)
+                    UploadDiagnostics.trace(action: "transfer.end", runID: runId, uploadID: entry.upload!.uploadId,
+                                            assetID: entry.upload!.assetId, result: status.map { (200..<300).contains($0) ? "uploaded" : "failed" } ?? "failed")
+                }
             }
             let prepared = try await WebDAVUploader(connection: connection, transport: UploadDisplayTransport(base: transport), debug: uploadDebug)
                 .uploadWithTarget(file: resource.url, filename: filename, assetId: entry.upload!.assetId, captureDate: resolution.date, targets: targets, targetRoot: baseFolder, folderCoordinator: folderCoordinator,
@@ -259,7 +358,12 @@ actor UploadCoordinator {
                         }
                     })
             debug?("upload.put.success")
-            return .success(path: prepared.path, filename: filename, contentAlreadyPresent: prepared.state == "contentAlreadyPresent")
+            let alreadyPresent = prepared.state == "contentAlreadyPresent"
+            if alreadyPresent {
+                UploadDiagnostics.trace(action: "transfer.end", runID: runId, uploadID: entry.upload!.uploadId,
+                                        assetID: entry.upload!.assetId, result: "already-present")
+            }
+            return .success(path: prepared.path, filename: filename, contentAlreadyPresent: alreadyPresent)
         } catch is CancellationError {
             debug?("upload.put.cancelled")
             return .cancelled
@@ -282,18 +386,20 @@ actor UploadCoordinator {
         guard !running else { throw RunError.alreadyRunning }
         do {
             return try await performRun(json: json, connection: connection, targetRoot: targetRoot, progress: progress, debug: debug, onUploaded: onUploaded)
-            } catch is CancellationError { throw CancellationError() }
+        } catch is CancellationError { throw CancellationError() }
         catch {
             // Inventory/receipt failures happen before per-asset jobs exist.
             // Keep every selected medium visible even when that early stage fails.
             if let document = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any],
                let assets = document["assets"] as? [[String: Any]] {
-                let failure = UploadFailure.capture(error, stage: .inventory)
+                let outcomeUnknown: Bool
+                if case UploadError.inventoryOutcomeUnknown = error { outcomeUnknown = true } else { outcomeUnknown = false }
+                let failure = outcomeUnknown ? nil : UploadFailure.capture(error, stage: .inventory)
                 let items = assets.enumerated().map { index, asset in
                     let filename = asset["filename"] as? String ?? L10n.text("file")
-                    return DisplayItem(id: String(index), filename: filename, source: filename, target: nil, status: .failed, error: failure)
+                    return DisplayItem(id: String(index), filename: filename, source: filename, target: nil, status: outcomeUnknown ? .open : .failed, error: failure)
                 }
-                progress?(Progress(completed: items.count, total: items.count, filename: nil, failed: true, cancelled: false, items: items))
+                progress?(Progress(completed: outcomeUnknown ? 0 : items.count, total: items.count, filename: nil, failed: !outcomeUnknown, cancelled: false, items: items))
             }
             throw error
         }
@@ -313,11 +419,19 @@ actor UploadCoordinator {
         debug?("upload.coordinator.entered")
         var receipts = FileManager.default.fileExists(atPath: receiptURL.path)
             ? try JSONDecoder().decode([Receipt].self, from: Data(contentsOf: receiptURL)) : []
+        var reconciledReceiptUploadIDs = Set<String>()
         // Reconcile successful PUTs before asking for new work; no second upload after a lost ACK response.
         for receipt in receipts where receipt.server == connection.base.absoluteString && receipt.user == connection.user {
-            try await confirm(receipt, connection: connection)
-            receipts.removeAll { $0.uploadId == receipt.uploadId }
-            try save(receipts)
+            do {
+                try await confirm(receipt, connection: connection)
+                reconciledReceiptUploadIDs.insert(receipt.uploadId)
+                receipts.removeAll { $0.uploadId == receipt.uploadId }
+                try save(receipts)
+            } catch let error as UploadError where Self.isStaleReceiptError(error) {
+                debug?("upload.receipt.stale target-missing")
+                receipts.removeAll { $0.uploadId == receipt.uploadId }
+                try save(receipts)
+            }
         }
         guard let document = try JSONSerialization.jsonObject(with: Data(canonicalJSON.utf8)) as? [String: Any],
               let source = document["source"] as? [String: Any], let sourceId = source["sourceId"] as? String,
@@ -326,12 +440,18 @@ actor UploadCoordinator {
         debug?("inventory.payload.assets=\(assets.count)")
         if assets.isEmpty { debug?("upload.outcome=empty-inventory") }
         let requestData = try JSONSerialization.data(withJSONObject: inventoryDocument)
-        UploadDiagnostics.log("inventory.request.sent", bytes: Int64(requestData.count), count: assets.count)
-        debug?("inventory.request.start")
-        debug?("POST inventory · payloadBytes=\(requestData.count)")
+        let attempt = try await inventoryAttemptStore.prepare(server: connection.base.absoluteString, username: connection.user,
+            sourceID: sourceId.lowercased(), payload: requestData)
+        try await requireInventoryProtocolV2(connection: connection)
         try await gate.checkpoint()
-        let inventoryData = try await post(inventoryDocument, endpoint: "inventory", connection: connection)
-        debug?("Response inventory · status=200 · responseBytes=\(inventoryData.count)")
+        let inventoryData: Data
+        if let savedResponse = attempt.response {
+            inventoryData = savedResponse
+            debug?("inventory.v2.response.restored run=\(attempt.idempotencyKey.uuidString.prefix(8)) bytes=\(savedResponse.count)")
+        } else {
+            inventoryData = try await postInventoryV2(attempt, connection: connection, assetCount: assets.count)
+        }
+        debug?("Response inventory v2 · responseBytes=\(inventoryData.count)")
         debug?("inventory.response.decode.start")
         UploadDiagnostics.log("inventory.response.decode.begin", bytes: Int64(inventoryData.count))
         let reply: InventoryReply
@@ -352,6 +472,12 @@ actor UploadCoordinator {
             debug?("upload.queue.skipped reason=invalid_response")
             throw UploadError.invalidResponse
         }
+        for entry in reply.assets {
+            if let ticket = entry.upload, reconciledReceiptUploadIDs.contains(ticket.uploadId) {
+                _ = await inventoryAttemptStore.markAssetCompleted(ticket.assetId, for: attempt.idempotencyKey)
+            }
+        }
+        var completedAssetIDs = await inventoryAttemptStore.completedAssets(for: attempt.idempotencyKey)
         let jobs: [UploadJob] = reply.assets.enumerated().compactMap { index, entry in
             debug?("inventory.response.state=\(entry.state)")
             debug?("inventory.response.ticket=\(entry.upload != nil)")
@@ -359,15 +485,27 @@ actor UploadCoordinator {
                 debug?("upload.queue.skipped reason=\(entry.state == "known" ? "known" : "no_ticket")")
                 return nil
             }
+            if let assetID = entry.upload?.assetId, completedAssetIDs.contains(assetID) {
+                debug?("upload.queue.skipped reason=locally-confirmed")
+                return nil
+            }
             debug?("upload.queue.added")
             return UploadJob(index: index, entry: entry)
         }
-        let totalUploads = jobs.count
-        var completedUploads = 0
-        var uploaded = 0
-        var uploadedImages = 0
-        var uploadedVideos = 0
-        var uploadedOther = 0
+        let totalUploads = reply.assets.filter { $0.state == "new" }.count
+        let assetMetadata = assets.map { asset in
+            (mediaType: asset["mediaType"] as? String, cloudIdentifier: asset["cloudIdentifier"] as? String,
+             localIdentifier: asset["localIdentifier"] as? String)
+        }
+        let completedAssetIndices = Set(reply.assets.enumerated().compactMap { index, entry -> Int? in
+            guard let ticket = entry.upload, completedAssetIDs.contains(ticket.assetId) else { return nil }
+            return index
+        })
+        var completedUploads = completedAssetIndices.count
+        var uploaded = completedUploads
+        var uploadedImages = completedAssetIndices.filter { assetMetadata[$0].mediaType == "image" }.count
+        var uploadedVideos = completedAssetIndices.filter { assetMetadata[$0].mediaType == "video" }.count
+        var uploadedOther = completedUploads - uploadedImages - uploadedVideos
         var alreadyInCloudImages = 0
         var alreadyInCloudVideos = 0
         var alreadyInCloudOther = 0
@@ -377,6 +515,10 @@ actor UploadCoordinator {
             if entry.state == "known" {
                 return DisplayItem(id: String(index), filename: filename,
                     source: filename, target: nil, status: .alreadyInCloud, error: nil)
+            }
+            if let ticket = entry.upload, completedAssetIDs.contains(ticket.assetId) {
+                return DisplayItem(id: String(index), filename: filename,
+                    source: filename, target: nil, status: .uploaded, error: nil)
             }
             return DisplayItem(id: String(index), filename: filename,
                 source: filename, target: nil, status: .uploading, error: nil)
@@ -394,6 +536,8 @@ actor UploadCoordinator {
                 let job = jobs[nextJob]
                 nextJob += 1
                 active += 1
+                UploadDiagnostics.trace(action: "ticket", runID: reply.runId, uploadID: job.entry.upload!.uploadId,
+                                        assetID: job.entry.upload!.assetId, state: "new")
                 group.addTask { [self] in
                     let outcome = await uploadAsset(index: job.index, entry: job.entry, assetsData: assetsData,
                         sourceId: sourceId, connection: connection, targetRoot: targetRoot, runId: reply.runId, debug: debug,
@@ -421,11 +565,16 @@ actor UploadCoordinator {
                 let ticket = outcome.job.entry.upload!
                 switch outcome.result {
                 case .cancelled:
+                    UploadDiagnostics.trace(action: "client.final", runID: reply.runId, uploadID: ticket.uploadId,
+                                            assetID: ticket.assetId, result: "cancelled")
                     group.cancelAll()
                     break
                 case let .success(path, filename, contentAlreadyPresent):
                     if contentAlreadyPresent {
-                        let mediaType = assets[outcome.job.index]["mediaType"] as? String
+                        if await inventoryAttemptStore.markAssetCompleted(ticket.assetId, for: attempt.idempotencyKey) {
+                            completedAssetIDs.insert(ticket.assetId)
+                        }
+                        let mediaType = assetMetadata[outcome.job.index].mediaType
                         if mediaType == "image" { alreadyInCloudImages += 1 }
                         else if mediaType == "video" { alreadyInCloudVideos += 1 }
                         else { alreadyInCloudOther += 1 }
@@ -436,7 +585,7 @@ actor UploadCoordinator {
                         continue
                     }
                     let receipt = Receipt(server: connection.base.absoluteString, user: connection.user,
-                        sourceId: sourceId.lowercased(), runId: reply.runId, uploadId: ticket.uploadId, path: path)
+                        sourceId: sourceId.lowercased(), runId: reply.runId, uploadId: ticket.uploadId, assetId: ticket.assetId, path: path)
                     var completionStage: UploadFailure.Stage = .receipt
                     do {
                         debug?("upload.complete.request.status=success")
@@ -445,15 +594,19 @@ actor UploadCoordinator {
                         completionStage = .completion
                         try await confirm(receipt, connection: connection)
                         completionStage = .receipt
+                        guard await inventoryAttemptStore.markAssetCompleted(ticket.assetId, for: attempt.idempotencyKey) else {
+                            throw UploadError.invalidResponse
+                        }
+                        completedAssetIDs.insert(ticket.assetId)
                         receipts.removeAll { $0.uploadId == ticket.uploadId }
                         try save(receipts)
                         uploaded += 1
-                        if let identity = assets[outcome.job.index]["cloudIdentifier"] as? String {
+                        if let identity = assetMetadata[outcome.job.index].cloudIdentifier {
                             onUploaded?(identity)
-                        } else if let identity = assets[outcome.job.index]["localIdentifier"] as? String {
+                        } else if let identity = assetMetadata[outcome.job.index].localIdentifier {
                             onUploaded?("local:\(identity)")
                         }
-                        let mediaType = assets[outcome.job.index]["mediaType"] as? String
+                        let mediaType = assetMetadata[outcome.job.index].mediaType
                         if mediaType == "image" { uploadedImages += 1 }
                         else if mediaType == "video" { uploadedVideos += 1 }
                         else { uploadedOther += 1 }
@@ -461,6 +614,8 @@ actor UploadCoordinator {
                         await displayState.updateStatus(index: outcome.job.index, status: .uploaded, target: path)
                         await displayState.complete()
                         progress?(await displayState.snapshot(filename: filename))
+                        UploadDiagnostics.trace(action: "client.final", runID: reply.runId, uploadID: ticket.uploadId,
+                                                assetID: ticket.assetId, result: "uploaded")
                     } catch is CancellationError {
                         group.cancelAll()
                         break
@@ -472,6 +627,8 @@ actor UploadCoordinator {
                         await displayState.complete()
                         debug?("Upload completion failed · \(failure.technicalDetail)")
                         progress?(await displayState.snapshot(filename: filename, failed: true))
+                        UploadDiagnostics.trace(action: "client.final", runID: reply.runId, uploadID: ticket.uploadId,
+                                                assetID: ticket.assetId, result: "failed")
                     }
                 case let .failed(filename, error):
                     if Task.isCancelled {
@@ -480,8 +637,11 @@ actor UploadCoordinator {
                     }
                     do {
                         debug?("upload.complete.request.status=failed")
+                        UploadDiagnostics.trace(action: "complete.begin", runID: reply.runId, uploadID: ticket.uploadId,
+                                                assetID: ticket.assetId, result: "failed")
                         _ = try await post(["sourceId": sourceId.lowercased(), "runId": reply.runId,
-                            "uploadId": ticket.uploadId, "status": "failed"], endpoint: "uploads/complete", connection: connection)
+                            "uploadId": ticket.uploadId, "status": "failed"], endpoint: "uploads/complete", connection: connection,
+                            trace: UploadTraceContext(runID: reply.runId, uploadID: ticket.uploadId, assetID: ticket.assetId))
                     } catch is CancellationError {
                         group.cancelAll()
                         break
@@ -492,6 +652,8 @@ actor UploadCoordinator {
                     await displayState.complete()
                     debug?("Upload failed · error=\(error)")
                     progress?(await displayState.snapshot(filename: filename, failed: true))
+                    UploadDiagnostics.trace(action: "client.final", runID: reply.runId, uploadID: ticket.uploadId,
+                                            assetID: ticket.assetId, result: "failed")
                 }
             }
         }
@@ -499,7 +661,7 @@ actor UploadCoordinator {
         let newCount = reply.assets.filter { $0.state == "new" }.count
         let knownCount = reply.assets.filter { $0.state == "known" }.count
         for (index, entry) in reply.assets.enumerated() where entry.state == "known" {
-            switch assets[index]["mediaType"] as? String {
+            switch assetMetadata[index].mediaType {
             case "image": alreadyInCloudImages += 1
             case "video": alreadyInCloudVideos += 1
             default: alreadyInCloudOther += 1
@@ -508,8 +670,31 @@ actor UploadCoordinator {
         debug?("Inventory decoded · assets=\(reply.assets.count) · new=\(newCount) · known=\(knownCount) · uploadTickets=\(totalUploads)")
         debug?("upload.counter.uploaded=\(uploaded)")
         debug?("upload.outcome=\(failed > 0 ? "failed" : (uploaded > 0 ? "success" : "nothingToDo"))")
-        return RunSummary(uploadedImages: uploadedImages, uploadedVideos: uploadedVideos, uploadedOther: uploadedOther,
+        let summary = RunSummary(uploadedImages: uploadedImages, uploadedVideos: uploadedVideos, uploadedOther: uploadedOther,
             alreadyInCloudImages: alreadyInCloudImages, alreadyInCloudVideos: alreadyInCloudVideos, alreadyInCloudOther: alreadyInCloudOther, failed: failed, finalProgress: await displayState.snapshot())
+        if failed == 0 { try await inventoryAttemptStore.remove(attempt.idempotencyKey) }
+        return summary
+    }
+
+    private static func isStaleReceiptError(_ error: UploadError) -> Bool {
+        guard case let .server(info) = error else { return false }
+        return info.code == "upload_target_missing"
+    }
+
+    private static func serverErrorDetails(_ error: any Error) -> (status: Int?, code: String?) {
+        switch error {
+        case let UploadError.server(info): return (info.status, info.code)
+        case let UploadError.http(status): return (status, nil)
+        default: return (nil, nil)
+        }
+    }
+
+    private static func traceEndAction(for endpoint: String) -> String {
+        switch endpoint {
+        case "uploads/prepare": return "prepare.end"
+        case "uploads/complete": return "complete.end"
+        default: return "\(endpoint).end"
+        }
     }
 }
 

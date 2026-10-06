@@ -965,53 +965,76 @@ private struct InventoryReviewScreen: View {
                 let presentation = ImportPresentationPhase.resolve(phase: importer.phase, completed: importer.completed, total: importer.total, isVerifyingCompletedUpload: importer.isVerifyingCompletedUpload)
                 if importer.isCancelling {
                     Text("Übertragung wird abgebrochen …")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.body).foregroundStyle(.secondary)
                 } else if importer.isWaitingForWiFi {
+                    if importer.isRunning {
+                        ProgressView(value: importer.overallProgress)
+                            .accessibilityLabel("Gesamtfortschritt")
+                    }
                     Text(ImportPresentationPhase.backgroundTransferMessage(hasActiveBackgroundTransfer: importer.hasActiveBackgroundTransfer, hasProgress: !importer.activeTransfers.isEmpty, waitingForWiFi: true, allowsCellularAccess: IOSTransferNetworkPreferences.useCellularAccess()) ?? "Upload wartet auf WLAN.")
-                        .font(.caption).foregroundStyle(.secondary)
+                        .font(.body).foregroundStyle(.secondary)
                     if !IOSTransferNetworkPreferences.useCellularAccess() {
                         Text("Mobilfunkübertragungen sind in den Einstellungen deaktiviert.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.body).foregroundStyle(.secondary)
                     }
                     if importer.total > 0 {
                         Text("\(importer.completed) von \(importer.total) übertragen")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.body).foregroundStyle(.secondary)
+                    }
+                    if !importer.activeTransfers.isEmpty {
+                        ProgressView(value: importer.overallProgress)
+                            .accessibilityLabel("Gesamtfortschritt")
+                        ForEach(importer.activeTransfers, id: \.job) { transfer in
+                            ProgressView(value: transfer.total > 0 ? Double(transfer.sent) / Double(transfer.total) : 0)
+                                .accessibilityLabel("Fortschritt der aktuellen Datei")
+                        }
                     }
                 } else if importer.hasActiveBackgroundTransfer {
+                    ProgressView(value: importer.overallProgress)
+                        .accessibilityLabel("Gesamtfortschritt")
                     if let message = ImportPresentationPhase.backgroundTransferMessage(hasActiveBackgroundTransfer: true, hasProgress: !importer.activeTransfers.isEmpty, waitingForWiFi: false, allowsCellularAccess: IOSTransferNetworkPreferences.useCellularAccess()) {
-                        Text(message).font(.caption).foregroundStyle(.secondary)
+                        Text(message).font(.body).foregroundStyle(.secondary)
                     }
                     if importer.activeTransfers.isEmpty {
                         Text("Die Netzwerkverbindung wurde gewechselt. Der Upload läuft weiter.")
-                            .font(.caption).foregroundStyle(.secondary)
+                            .font(.body).foregroundStyle(.secondary)
                     }
-                    Text("\(importer.completed) von \(importer.total) übertragen").font(.caption).foregroundStyle(.secondary)
+                    Text("\(importer.completed) von \(importer.total) übertragen").font(.body).foregroundStyle(.secondary)
+                    ForEach(importer.activeTransfers, id: \.job) { transfer in
+                        ProgressView(value: transfer.total > 0 ? Double(transfer.sent) / Double(transfer.total) : 0)
+                            .accessibilityLabel("Fortschritt der aktuellen Datei")
+                    }
                     if importer.uploaded > 0 { Text("Übertragen: \(importer.uploaded)") }
                     if importer.alreadyPresent > 0 { Text("Bereits vorhanden: \(importer.alreadyPresent)") }
                 } else if presentation == .albumSync {
                     Text("Übertragung abgeschlossen")
                     ProgressView()
-                    Text("Alben werden abgeglichen …").font(.caption).foregroundStyle(.secondary)
+                    Text("Alben werden abgeglichen …").font(.body).foregroundStyle(.secondary)
                 } else if presentation == .completed {
                     Text("Übertragung abgeschlossen")
                 } else if presentation != .idle {
+                    ProgressView(value: importer.overallProgress)
+                        .accessibilityLabel("Gesamtfortschritt")
                     if presentation != .serverVerification, let filename = importer.currentFilename {
                         Text(filename)
-                        ProgressView(value: importer.overallProgress)
                         if !importer.activeTransfers.isEmpty {
                             ForEach(importer.activeTransfers, id: \.job) { transfer in
-                                Text("\(ByteCountFormatter.string(fromByteCount: transfer.sent, countStyle: .file)) von \(ByteCountFormatter.string(fromByteCount: transfer.total, countStyle: .file))")
-                                    .font(.caption).foregroundStyle(.secondary)
+                                VStack(alignment: .leading, spacing: 4) {
+                                    ProgressView(value: transfer.total > 0 ? Double(transfer.sent) / Double(transfer.total) : 0)
+                                        .accessibilityLabel("Fortschritt der aktuellen Datei")
+                                    Text("\(ByteCountFormatter.string(fromByteCount: transfer.sent, countStyle: .file)) von \(ByteCountFormatter.string(fromByteCount: transfer.total, countStyle: .file))")
+                                        .font(.body).foregroundStyle(.secondary)
+                                }
                             }
                         }
                     }
-                    Text("\(importer.completed) von \(importer.total) übertragen").font(.caption).foregroundStyle(.secondary)
+                    Text("\(importer.completed) von \(importer.total) übertragen").font(.body).foregroundStyle(.secondary)
                     if presentation == .serverVerification {
                         Text("Übertragung abgeschlossen")
-                        Text("Datei wird in Nextcloud überprüft …").font(.caption).foregroundStyle(.secondary)
-                        Text("Bei großen Videos kann dies etwas dauern.").font(.caption).foregroundStyle(.secondary)
+                        Text("Datei wird in Nextcloud überprüft …").font(.body).foregroundStyle(.secondary)
+                        Text("Bei großen Videos kann dies etwas dauern.").font(.body).foregroundStyle(.secondary)
                     } else {
-                        Text(importerStatusText).font(.caption).foregroundStyle(.secondary)
+                        Text(importerStatusText).font(.body).foregroundStyle(.secondary)
                     }
                     if importer.uploaded > 0 { Text("Übertragen: \(importer.uploaded)") }
                     if importer.alreadyPresent > 0 { Text("Bereits vorhanden: \(importer.alreadyPresent)") }
@@ -1080,11 +1103,18 @@ private struct InventoryReviewScreen: View {
         guard connection.parsedSourceId != nil else { error = InventoryCheckError.invalidSourceIdentifier.localizedDescription; return }
         do {
             let assets = try library.inventory(for: selection.assets)
+            let source = PhotoSource(sourceId: connection.parsedSourceId!, name: "Apple Photos")
+            let payload = try InventoryJSON.encode(assets, source: source)
+            let requestStore = InventoryPreviewRequestStore()
+            let key = try await requestStore.prepare(server: connection.server, username: connection.username, sourceID: source.sourceId, payload: payload)
             let reply = try await InventoryCheckClient.check(
                 connection: connection.makeConnection(),
-                source: PhotoSource(sourceId: connection.parsedSourceId!, name: "Apple Photos"),
-                assets: assets
+                source: source,
+                assets: assets,
+                idempotencyKey: key,
+                persistedPayload: payload
             )
+            try await requestStore.remove(key)
             result = InventoryCheckResult(
                 selected: assets.count,
                 known: reply.summary.known,

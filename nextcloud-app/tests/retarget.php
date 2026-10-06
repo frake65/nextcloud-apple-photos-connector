@@ -134,8 +134,22 @@ function retargetScenarios(): void {
             'legacy retransferMissing cannot suppress recovery of a missing file');
     }
     $run=$f->scan();$request->params=['sourceId'=>$f->source['sourceId'],'runId'=>$run['runId'],'uploadId'=>$run['assets'][0]['upload']['uploadId'],'bytes'=>8,'sha256'=>hash('sha256','ORIGINAL'),'folder'=>'Attacker','retarget_allowed'=>true,'target_id'=>null];
-    $prepareController=new OCA\ApplePhotosConnector\Controller\UploadController($request,$f->complete,$session,$f->prepare);
-    check($prepareController->prepare()->getStatus()===200,'R10: missing current is recoverable only from server-issued ticket state');
+    $prepareController=new OCA\ApplePhotosConnector\Controller\UploadController($request,$f->complete,$session,$f->prepare,new TestLogger());
+    $preparedResponse = $prepareController->prepare();
+    check($preparedResponse->getStatus()===200,'R10: missing current is recoverable only from server-issued ticket state');
+    $request->params['status'] = 'uploaded';
+    $request->params['path'] = $preparedResponse->getData()['path'];
+    $missingController = new OCA\ApplePhotosConnector\Controller\UploadController(
+        $request,
+        new UploadService($f->repo, new MissingTargetFiles()),
+        $session,
+        new UploadTargetService($f->repo, new MissingTargetFiles()),
+        new TestLogger()
+    );
+    $missingResponse = $missingController->complete();
+    check($missingResponse->getStatus() === 409
+        && $missingResponse->getData() === ['error' => 'Upload target is missing', 'code' => 'upload_target_missing'],
+        'R10: missing upload target returns a structured 409 without exposing the exception');
     foreach ([['other',$f->source['sourceId'],$run['runId']],[$f->user,'b50e8400-e29b-41d4-a716-446655440099',$run['runId']],[$f->user,$f->source['sourceId'],$f->first['runId']]] as [$user,$source,$rid]) {
         rejects(fn()=>$f->prepare->prepare($user,$source,$rid,$run['assets'][0]['upload']['uploadId'],8,hash('sha256','ORIGINAL'),'New'),'R11: foreign user/source/run ticket rejected');
     }

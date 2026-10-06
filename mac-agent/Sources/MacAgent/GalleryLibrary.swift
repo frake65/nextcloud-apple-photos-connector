@@ -293,7 +293,6 @@ actor GalleryLibrary: GalleryLibraryProviding {
                 batchValues[local] = value
             }
             GalleryDebug.log("gallery.identifier.batch.complete count=\(missing.count)")
-            GalleryDiagnostics.log("gallery-models", extra: "held=\(cache.count)")
         }
         return assets.map { asset in
             // Keep values needed by this batch even when the cache was trimmed.
@@ -302,17 +301,34 @@ actor GalleryLibrary: GalleryLibraryProviding {
     }
 
     private func records(_ result: PHFetchResult<PHAsset>) async throws -> GallerySelection {
+        let runID = UUID().uuidString
+        let mode = "all"
+        let runStart = DispatchTime.now().uptimeNanoseconds
+        let rssBefore = GalleryDiagnostics.currentRSSBytes()
+        let batchCount = (result.count + batchSize - 1) / batchSize
+        GalleryDiagnostics.log("gallery-resolve.start", extra: "runId=\(runID) mode=\(mode) assetCount=\(result.count)")
         var values = GallerySelection()
-        for start in stride(from: 0, to: result.count, by: batchSize) {
+        for (batchIndex, start) in stride(from: 0, to: result.count, by: batchSize).enumerated() {
             try await gate.checkpoint()
+            let batchStart = DispatchTime.now().uptimeNanoseconds
+            let batchRSSBefore = GalleryDiagnostics.currentRSSBytes()
+            let cacheBefore = cache.count
             let batch = autoreleasepool {
                 resolve((start..<min(start + batchSize, result.count)).map { result.object(at: $0) })
             }
             for asset in batch where values.identities.insert(asset.identity).inserted {
                 if asset.isVideo { values.videos += 1 } else { values.photos += 1 }
             }
+            let batchRSSAfter = GalleryDiagnostics.currentRSSBytes()
+            let batchDurationMs = Double(DispatchTime.now().uptimeNanoseconds - batchStart) / 1_000_000
+            let batchDurationText = String(format: "%.1f", batchDurationMs)
+            GalleryDiagnostics.log("gallery-resolve.batch", extra: "runId=\(runID) batchIndex=\(batchIndex + 1) batchCount=\(batchCount) assetCount=\(batch.count) cacheBefore=\(cacheBefore) cacheAfter=\(cache.count) rssBefore=\(batchRSSBefore) rssAfter=\(batchRSSAfter) durationMs=\(batchDurationText)")
             await Task.yield()
         }
+        let rssAfter = GalleryDiagnostics.currentRSSBytes()
+        let durationMs = Double(DispatchTime.now().uptimeNanoseconds - runStart) / 1_000_000
+        let durationText = String(format: "%.1f", durationMs)
+        GalleryDiagnostics.log("gallery-resolve.complete", extra: "runId=\(runID) mode=\(mode) assetCount=\(result.count) durationMs=\(durationText) rssBefore=\(rssBefore) rssAfter=\(rssAfter) rssDelta=\(Int64(rssAfter) - Int64(rssBefore))")
         return values
     }
 
@@ -323,10 +339,19 @@ actor GalleryLibrary: GalleryLibraryProviding {
 
     func resolveSelection(_ identities: Set<String>) async throws -> GallerySelection {
         let values = Array(identities)
+        let runID = UUID().uuidString
+        let mode = "selection"
+        let runStart = DispatchTime.now().uptimeNanoseconds
+        let rssBefore = GalleryDiagnostics.currentRSSBytes()
+        let batchCount = (values.count + batchSize - 1) / batchSize
+        GalleryDiagnostics.log("gallery-resolve.start", extra: "runId=\(runID) mode=\(mode) assetCount=\(values.count)")
         var result = GallerySelection(identities: identities)
         var counted: Set<String> = []
-        for start in stride(from: 0, to: values.count, by: batchSize) {
+        for (batchIndex, start) in stride(from: 0, to: values.count, by: batchSize).enumerated() {
             try await gate.checkpoint()
+            let batchStart = DispatchTime.now().uptimeNanoseconds
+            let batchRSSBefore = GalleryDiagnostics.currentRSSBytes()
+            let cacheBefore = cache.count
             let batch = values[start..<min(start + batchSize, values.count)]
             let clouds = batch.filter { $0.hasPrefix("cloud:") }.compactMap { CloudIdentifierCodec.decode(String($0.dropFirst(6))) }
             var locals = batch.filter { $0.hasPrefix("local:") }.map { String($0.dropFirst(6)) }
@@ -344,8 +369,16 @@ actor GalleryLibrary: GalleryLibraryProviding {
                     if asset.isVideo { result.videos += 1 } else { result.photos += 1 }
                 }
             }
+            let batchRSSAfter = GalleryDiagnostics.currentRSSBytes()
+            let batchDurationMs = Double(DispatchTime.now().uptimeNanoseconds - batchStart) / 1_000_000
+            let batchDurationText = String(format: "%.1f", batchDurationMs)
+            GalleryDiagnostics.log("gallery-resolve.batch", extra: "runId=\(runID) batchIndex=\(batchIndex + 1) batchCount=\(batchCount) assetCount=\(resolved.count) cacheBefore=\(cacheBefore) cacheAfter=\(cache.count) rssBefore=\(batchRSSBefore) rssAfter=\(batchRSSAfter) durationMs=\(batchDurationText)")
             await Task.yield()
         }
+        let rssAfter = GalleryDiagnostics.currentRSSBytes()
+        let durationMs = Double(DispatchTime.now().uptimeNanoseconds - runStart) / 1_000_000
+        let durationText = String(format: "%.1f", durationMs)
+        GalleryDiagnostics.log("gallery-resolve.complete", extra: "runId=\(runID) mode=\(mode) assetCount=\(values.count) durationMs=\(durationText) rssBefore=\(rssBefore) rssAfter=\(rssAfter) rssDelta=\(Int64(rssAfter) - Int64(rssBefore))")
         return result
     }
 

@@ -31,6 +31,24 @@ class TestFiles extends UploadedFileLocator {
     }
 }
 
+final class MissingTargetFiles extends TestFiles {
+    public function fileId(string $user, string $path): int {
+        throw new \OCP\Files\NotFoundException('test target is missing');
+    }
+}
+
+final class TestLogger implements \Psr\Log\LoggerInterface {
+    public function emergency(string|\Stringable $message, array $context = []): void {}
+    public function alert(string|\Stringable $message, array $context = []): void {}
+    public function critical(string|\Stringable $message, array $context = []): void {}
+    public function error(string|\Stringable $message, array $context = []): void {}
+    public function warning(string|\Stringable $message, array $context = []): void {}
+    public function notice(string|\Stringable $message, array $context = []): void {}
+    public function info(string|\Stringable $message, array $context = []): void {}
+    public function debug(string|\Stringable $message, array $context = []): void {}
+    public function log($level, string|\Stringable $message, array $context = []): void {}
+}
+
 class FailingUploadRepository extends \OCA\ApplePhotosConnector\Db\InventoryRepository {
     public function updateOwned(string $table, string $user, string $key, string|int $id, array $values): void {
         parent::updateOwned($table, $user, $key, $id, $values);

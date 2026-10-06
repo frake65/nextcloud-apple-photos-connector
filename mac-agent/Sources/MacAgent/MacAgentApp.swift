@@ -678,8 +678,10 @@ private struct InventoryView: View {
                             ProgressView(value: Double(progress.completed) / Double(progress.total))
                         }
                         if let filename = progress.filename {
-                            Text(progress.failed ? L10n.text("failed") + ": \(filename)" : L10n.text("file") + ": \(filename)")
-                                .foregroundStyle(progress.failed ? .red : .primary)
+                            let filenameLabel = progress.failed ? L10n.text("failed") : L10n.text("file")
+                            let filenameText = "\(filenameLabel): \(filename)"
+                            Text(filenameText)
+                                .foregroundStyle(progress.failed ? Color.red : Color.primary)
                         } else {
                             Text(L10n.text(progress.activityLabelKey))
                         }
@@ -758,7 +760,7 @@ private struct InventoryView: View {
         }
         .tint(.nextcloudBlue)
         .padding(20)
-        .frame(minWidth: 900, minHeight: 650)
+        .frame(minWidth: 900, maxWidth: .infinity, minHeight: 650, maxHeight: .infinity, alignment: .topLeading)
         .sheet(isPresented: $model.uploadInProgress) {
             UploadProgressSheet(progress: model.uploadProgress, state: model.uploadState, debugLog: model.debugLog, debugEnabled: debugMode) { model.cancelUpload() }
         }
@@ -876,26 +878,27 @@ private struct UploadProgressSheet: View {
         }
     }
     var body: some View {
+        let language = L10n.currentLanguage()
         VStack(alignment: .leading, spacing: 14) {
-            Text(L10n.text(titleKey)).font(.headline)
+            Text(L10n.text(titleKey, language: language)).font(.headline)
             if let progress {
                 VStack(alignment: .leading, spacing: 14) {
                     if progress.total > 0 {
                         ProgressView(value: Double(progress.completed) / Double(progress.total))
                     }
                     if progress.total == 0 {
-                        Text(L10n.text(progress.activityLabelKey))
+                        Text(L10n.text(progress.activityLabelKey, language: language))
                             .lineLimit(nil)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     } else if !progress.finished {
-                        Text(progress.filename.map { L10n.format("importCurrentFile", $0) } ?? L10n.text("preparingUploads"))
+                        Text(progress.filename.map { L10n.format("importCurrentFile", $0, language: language) } ?? L10n.text("preparingUploads", language: language))
                             .lineLimit(nil)
                             .fixedSize(horizontal: false, vertical: true)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
                     if progress.total > 0 {
-                        Text(L10n.format("uploadsProgressFormat", progress.completed, progress.total))
+                        Text(L10n.format("uploadsProgressFormat", progress.completed, progress.total, language: language))
                             .foregroundStyle(.secondary)
                             .lineLimit(nil)
                             .fixedSize(horizontal: false, vertical: true)
@@ -913,11 +916,11 @@ private struct UploadProgressSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 if !progress.items.isEmpty {
-                    Text(L10n.text("details"))
+                    Text(L10n.text("details", language: language))
                         .font(.subheadline)
                         .foregroundStyle(.secondary)
                     ScrollView(.vertical, showsIndicators: true) {
-                        VStack(alignment: .leading, spacing: 8) {
+                        LazyVStack(alignment: .leading, spacing: 8) {
                             ForEach(progress.items) { item in
                                 VStack(alignment: .leading, spacing: 2) {
                                 Text(item.filename)
@@ -926,7 +929,7 @@ private struct UploadProgressSheet: View {
                                     .fixedSize(horizontal: false, vertical: true)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                     .layoutPriority(1)
-                                Text(Self.statusText(item.status))
+                                Text(Self.statusText(item.status, language: language))
                                     .foregroundStyle(item.status == .failed ? .red : .secondary)
                                     .lineLimit(nil)
                                     .fixedSize(horizontal: false, vertical: true)
@@ -945,14 +948,14 @@ private struct UploadProgressSheet: View {
                                             .textSelection(.enabled)
                                     }
                                 }
-                                Text(L10n.format("importSource", item.source))
+                                Text(L10n.format("importSource", item.source, language: language))
                                     .font(.caption)
                                     .foregroundStyle(.secondary)
                                     .lineLimit(nil)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .frame(maxWidth: .infinity, alignment: .leading)
                                 if let target = item.target {
-                                    Text(L10n.format("importTarget", target))
+                                    Text(L10n.format("importTarget", target, language: language))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(nil)
@@ -972,10 +975,10 @@ private struct UploadProgressSheet: View {
                             .stroke(.quaternary, lineWidth: 1)
                     }
                 }
-            } else { ProgressView(); Text(L10n.text("preparingUploads")) }
-            if debugEnabled { GroupBox(L10n.text("debug")) {
+            } else { ProgressView(); Text(L10n.text("preparingUploads", language: language)) }
+            if debugEnabled { GroupBox(L10n.text("debug", language: language)) {
                 ScrollView {
-                    Text(debugLog.isEmpty ? L10n.text("noNetworkActivity") : debugLog.joined(separator: "\n"))
+                    Text(debugLog.isEmpty ? L10n.text("noNetworkActivity", language: language) : debugLog.joined(separator: "\n"))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .font(.system(.caption, design: .monospaced))
                         .textSelection(.enabled)
@@ -985,16 +988,22 @@ private struct UploadProgressSheet: View {
             HStack {
                 Spacer()
                 if state == .completed || state == .cancelled || state == .failed || state == .albumFailed {
-                    Button(L10n.text("closeImport")) { dismiss() }
+                    Button(L10n.text("closeImport", language: language)) { dismiss() }
                 } else {
-                    Button(state == .cancelling ? L10n.text("uploadCancelling") : L10n.text("cancelUpload"), role: .cancel) { cancel() }
+                    Button(state == .cancelling ? L10n.text("uploadCancelling", language: language) : L10n.text("cancelUpload", language: language), role: .cancel) { cancel() }
                         .disabled(state == .cancelling)
                 }
             }
         }.padding(24).frame(width: 380)
     }
-    private static func statusText(_ status: UploadCoordinator.DisplayStatus) -> String {
-        status.label
+    private static func statusText(_ status: UploadCoordinator.DisplayStatus, language: String) -> String {
+        switch status {
+        case .uploading: L10n.text("uploadRunning", language: language)
+        case .uploaded: L10n.text("assetUploaded", language: language)
+        case .alreadyInCloud: L10n.text("assetAlreadyInCloud", language: language)
+        case .failed: L10n.text("failed", language: language)
+        case .open: L10n.text("assetOpen", language: language)
+        }
     }
 }
 
@@ -1003,15 +1012,20 @@ private struct PhotoThumbnailGrid: View {
     private let columns = [GridItem(.adaptive(minimum: 96), spacing: 8)]
 
     var body: some View {
-        ScrollView {
-            LazyVGrid(columns: columns, spacing: 8) {
-                ForEach(0..<model.assetCount, id: \.self) { index in
-                    GalleryCell(model: model, index: index)
+        GeometryReader { geometry in
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 8) {
+                    ForEach(0..<model.assetCount, id: \.self) { index in
+                        GalleryCell(model: model, index: index)
+                    }
                 }
+                .padding(4)
+                .id(model.generation)
             }
-            .padding(4)
-            .id(model.generation)
-        }.frame(minHeight: 180)
+            .frame(height: GalleryLayout.viewportHeight(availableHeight: geometry.size.height))
+        }
+        .frame(minHeight: GalleryLayout.minimumViewportHeight)
+        .layoutPriority(1)
     }
 }
 
@@ -1075,25 +1089,33 @@ private struct AlbumGrid: View {
     private let columns = [GridItem(.adaptive(minimum: 150), spacing: 10)]
 
     var body: some View {
-        ScrollView {
-            LazyVGrid(columns: columns, spacing: 10) {
-                ForEach(model.albumDetails, id: \.inventory.localIdentifier) { detail in
-                    let album = detail.inventory
-                    let identity = PhotoSelectionIdentity.album(album)
-                    Button { model.toggleAlbum(album) } label: {
-                        VStack(alignment: .leading, spacing: 4) {
-                            AlbumCover(model: model, local: detail.cover)
-                            Text(album.name).lineLimit(1)
-                            Text(mediaSummary(images: detail.photos, videos: detail.videos))
-                                .font(.caption).foregroundStyle(.secondary)
+        GeometryReader { geometry in
+            ScrollView {
+                LazyVGrid(columns: columns, spacing: 10) {
+                    ForEach(model.albumDetails, id: \.inventory.localIdentifier) { detail in
+                        let album = detail.inventory
+                        let identity = PhotoSelectionIdentity.album(album)
+                        Button { model.toggleAlbum(album) } label: {
+                            VStack(alignment: .leading, spacing: 4) {
+                                AlbumCover(model: model, local: detail.cover)
+                                Text(album.name).lineLimit(1)
+                                Text(mediaSummary(images: detail.photos, videos: detail.videos))
+                                    .font(.caption).foregroundStyle(.secondary)
+                            }
+                            .padding(6)
+                            .background(model.selectedAlbumIDs.contains(identity) ? Color.nextcloudBlue.opacity(0.25) : Color.clear)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
                         }
-                        .padding(6)
-                        .background(model.selectedAlbumIDs.contains(identity) ? Color.nextcloudBlue.opacity(0.25) : Color.clear)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                    }.buttonStyle(.plain).disabled(model.selectionBusy || model.loading)
+                        .buttonStyle(.plain)
+                        .disabled(model.selectionBusy || model.loading)
+                    }
                 }
-            }.padding(4)
-        }.frame(minHeight: 180)
+                .padding(4)
+            }
+            .frame(height: GalleryLayout.viewportHeight(availableHeight: geometry.size.height))
+        }
+        .frame(minHeight: GalleryLayout.minimumViewportHeight)
+        .layoutPriority(1)
         .onAppear { model.requestAlbums() }
     }
 

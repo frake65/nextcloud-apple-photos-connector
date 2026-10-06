@@ -1,6 +1,22 @@
 import XCTest
 @testable import InventoryCore
 
+final class NetworkTransportErrorPropagationTests: XCTestCase {
+    func testStructuredAPCErrorPreservesCodeAndMessage() throws {
+        let data = Data(#"{"code":"upload_target_missing","error":"Upload target is missing","runId":"run"}"#.utf8)
+        let error = try XCTUnwrap(NetworkTransport.structuredServerError(status: 409, data: data))
+        XCTAssertEqual(error.status, 409)
+        XCTAssertEqual(error.code, "upload_target_missing")
+        XCTAssertEqual(error.message, "Upload target is missing")
+        XCTAssertEqual(error.runId, "run")
+    }
+
+    func testUnstructuredHTTPErrorRemainsWithoutStructuredCode() {
+        XCTAssertNil(NetworkTransport.structuredServerError(status: 500, data: Data(#"{"error":"server failure"}"#.utf8)))
+        XCTAssertNil(NetworkTransport.structuredServerError(status: 409, data: Data(#"{"error":"conflict"}"#.utf8)))
+    }
+}
+
 final class WebDAVTargetRootTests: XCTestCase {
     func testNetworkTimeoutClassesKeepNormalAndLongRunningSemantics() {
         XCTAssertEqual(NetworkTransport.timeout(for: .api).request, 20)

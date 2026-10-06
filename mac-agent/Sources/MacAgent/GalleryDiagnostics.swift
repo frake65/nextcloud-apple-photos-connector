@@ -11,13 +11,13 @@ enum GalleryDiagnostics {
     }
 
     static func log(_ phase: String, extra: String = "") {
-        let rss = memoryBytes()
+        let rss = currentRSSBytes()
         let line = "diagnostic.phase=\(phase) rssBytes=\(rss)\(extra.isEmpty ? "" : " \(extra)")"
         GalleryDebug.log(line)
         if noThumbnails || noPhotoKit { print("APC_DIAGNOSTIC \(line)") }
     }
 
-    private static func memoryBytes() -> UInt64 {
+    static func currentRSSBytes() -> UInt64 {
         var info = mach_task_basic_info()
         var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size) / 4
         let result = withUnsafeMutablePointer(to: &info) {

@@ -45,6 +45,7 @@ final class SettingsUploadPauseTests: XCTestCase {
         func send(_ request: URLRequest, file: URL?) async throws -> DAVResponse {
             hosts.append(request.url!.host!)
             let path = request.url!.path
+            if path.hasSuffix("/status") { return DAVResponse(status: 200, data: Data(#"{"status":"ok","protocols":{"inventory":2}}"#.utf8)) }
             if path.hasSuffix("/inventory") {
                 inventories += 1
                 let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
@@ -74,6 +75,12 @@ final class SettingsUploadPauseTests: XCTestCase {
             AssetInventory(localIdentifier: "local\($0)", mediaType: "image", creationDate: Date(timeIntervalSince1970: 0), filename: "test.jpg")
         }, source: source)
     }
+
+    private func inventoryAttemptStore() -> InventoryAttemptStore {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return InventoryAttemptStore(fileURL: directory.appendingPathComponent("attempts.json"))
+    }
     private func connection(_ host: String = "old.invalid") throws -> ConnectorConnection {
         try ConnectorConnection(server: "https://\(host)", user: "test", password: "test")
     }
@@ -89,7 +96,7 @@ final class SettingsUploadPauseTests: XCTestCase {
         let gate = SettingsWorkGate()
         let exporter = Exporter()
         let transport = Transport(count: 7)
-        let coordinator = UploadCoordinator(exporter: exporter, transport: transport, gate: gate)
+        let coordinator = UploadCoordinator(exporter: exporter, transport: transport, gate: gate, inventoryAttemptStore: inventoryAttemptStore())
         let payload = try json(7), connection = try connection()
         let task = Task { try await coordinator.run(json: payload, connection: connection) }
         await eventually { await exporter.count() == 3 }
@@ -118,7 +125,7 @@ final class SettingsUploadPauseTests: XCTestCase {
         let gate = SettingsWorkGate()
         gate.setPaused(true)
         let transport = Transport(count: 1, known: true)
-        let coordinator = UploadCoordinator(exporter: Exporter(), transport: transport, gate: gate)
+        let coordinator = UploadCoordinator(exporter: Exporter(), transport: transport, gate: gate, inventoryAttemptStore: inventoryAttemptStore())
         let payload = try json(1), connection = try connection()
         let task = Task { try await coordinator.run(json: payload, connection: connection) }
         await eventually { gate.waitingCount == 1 }
@@ -140,7 +147,7 @@ final class SettingsUploadPauseTests: XCTestCase {
         let gate = SettingsWorkGate()
         gate.setPaused(true)
         let transport = Transport(count: 1, known: true)
-        let coordinator = UploadCoordinator(exporter: Exporter(), transport: transport, gate: gate)
+        let coordinator = UploadCoordinator(exporter: Exporter(), transport: transport, gate: gate, inventoryAttemptStore: inventoryAttemptStore())
         let payload = try json(1), connection = try connection()
         let task = Task { try await coordinator.run(json: payload, connection: connection) }
         await eventually { gate.waitingCount == 1 }
@@ -160,7 +167,7 @@ final class SettingsUploadPauseTests: XCTestCase {
         let gate = SettingsWorkGate()
         let exporter = Exporter(writesFiles: true)
         let transport = Transport(count: 4)
-        let coordinator = UploadCoordinator(exporter: exporter, transport: transport, gate: gate)
+        let coordinator = UploadCoordinator(exporter: exporter, transport: transport, gate: gate, inventoryAttemptStore: inventoryAttemptStore())
         let payload = try json(4)
         var currentConnection = try connection()
         var currentRoot = "Original"

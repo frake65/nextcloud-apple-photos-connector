@@ -18,5 +18,13 @@ xcuserdata/
 *.cer
 *.crt
 *.key
+*.p8
+*.local.xcconfig
+Local.xcconfig
+.env
+.env.*
+!.env.example
+*.xcarchive/
+*.xcresult/
 mac-agent/dist/
 mac-agent/.build/

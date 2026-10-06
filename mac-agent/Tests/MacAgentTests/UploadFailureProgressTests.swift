@@ -9,7 +9,7 @@ actor MKCOLCounter {
 }
 
 final class UploadFailureProgressTests: XCTestCase {
-    enum Mode: Sendable { case success, put413, timeout, export, complete, known, mixed, inventory, prepare, folder, receipt }
+    enum Mode: Sendable { case success, put413, timeout, export, complete, known, mixed, inventory, prepare, folder, receipt, staleReceipt, receiptServerError, receiptNetworkError }
     struct Exporter: PhotoOriginalExporting {
         let mode: Mode
         func export(localIdentifier: String) async throws -> PhotoOriginalExporter.Export {
@@ -27,11 +27,15 @@ final class UploadFailureProgressTests: XCTestCase {
         private(set) var activeMKCOL = 0
         private(set) var maxActiveMKCOL = 0
         private(set) var putCalls = 0
+        private(set) var inventoryCalls = 0
+        private var completionErrorUsed = false
         init(_ mode: Mode) { self.mode = mode }
         func send(_ request: URLRequest, file: URL?) async throws -> DAVResponse {
             let path = request.url!.path
             func json(_ value: Any) throws -> DAVResponse { DAVResponse(status: 200, data: try JSONSerialization.data(withJSONObject: value)) }
+            if path.hasSuffix("/status") { return try json(["status": "ok", "protocols": ["inventory": 2]]) }
             if path.hasSuffix("/inventory") {
+                inventoryCalls += 1
                 if mode == .inventory { throw URLError(.timedOut) }
                 let requestBody = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
                 let count = (requestBody["assets"] as? [[String: Any]])?.count ?? 3
@@ -62,6 +66,14 @@ final class UploadFailureProgressTests: XCTestCase {
                 return DAVResponse(status: 201)
             }
             if path.hasSuffix("/uploads/complete") {
+                if !completionErrorUsed {
+                    completionErrorUsed = true
+                    if mode == .staleReceipt {
+                        return DAVResponse(status: 409, data: Data(#"{"error":"Upload target is missing","code":"upload_target_missing"}"#.utf8))
+                    }
+                    if mode == .receiptServerError { return DAVResponse(status: 500, data: Data(#"{"error":"server failure"}"#.utf8)) }
+                    if mode == .receiptNetworkError { throw URLError(.timedOut) }
+                }
                 let body = try JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
                 if mode == .complete && body["uploadId"] as? String == "u1" { return DAVResponse(status: 507) }
                 return DAVResponse(status: 200)
@@ -92,10 +104,15 @@ final class UploadFailureProgressTests: XCTestCase {
             try Data("not a directory".utf8).write(to: blocked)
             receiptURL = blocked.appendingPathComponent("receipts.json")
         }
-        let coordinator = UploadCoordinator(exporter: Exporter(mode: mode), transport: Transport(mode), receiptURL: receiptURL)
+        let coordinator = UploadCoordinator(exporter: Exporter(mode: mode), transport: Transport(mode), receiptURL: receiptURL, inventoryAttemptStore: inventoryAttemptStore())
         let events = Events()
         let summary = try await coordinator.run(json: payload(count: count), connection: connection(), targetRoot: "Root", progress: { events.receive($0) }, onUploaded: { events.success($0) })
         return (summary, events)
+    }
+    private func inventoryAttemptStore() -> InventoryAttemptStore {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return InventoryAttemptStore(fileURL: directory.appendingPathComponent("attempts.json"))
     }
     private func payload(count: Int = 3) throws -> String {
         try InventoryJSON.encode((0..<count).map {
@@ -103,6 +120,55 @@ final class UploadFailureProgressTests: XCTestCase {
         }, source: PhotoSource(sourceId: UUID(), name: "Test"))
     }
     private func connection() throws -> ConnectorConnection { try ConnectorConnection(server: "https://example.invalid", user: "test", password: "test") }
+    private func writeReceipt(at url: URL, connection: ConnectorConnection) throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let receipt: [[String: String]] = [[
+            "server": connection.base.absoluteString, "user": connection.user,
+            "sourceId": "550e8400-e29b-41d4-a716-446655440000",
+            "runId": "550e8400-e29b-41d4-a716-446655440001",
+            "uploadId": "550e8400-e29b-41d4-a716-446655440002",
+            "path": "Photos/stale.jpg"
+        ]]
+        try JSONEncoder().encode(receipt).write(to: url)
+    }
+
+    func testStaleReceiptIsRemovedAndInventoryContinues() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let receiptURL = directory.appendingPathComponent("receipts.json")
+        let connection = try connection()
+        try writeReceipt(at: receiptURL, connection: connection)
+        let transport = Transport(.staleReceipt)
+        let coordinator = UploadCoordinator(exporter: Exporter(mode: .success), transport: transport,
+            receiptURL: receiptURL, inventoryAttemptStore: inventoryAttemptStore())
+
+        let summary = try await coordinator.run(json: payload(count: 2), connection: connection, targetRoot: "Root")
+
+        XCTAssertEqual(await transport.inventoryCalls, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: receiptURL.path))
+        XCTAssertEqual(summary.failed, 0)
+        XCTAssertEqual(summary.uploadedImages, 2)
+    }
+
+    func testUnknownReceiptErrorsRemainPersisted() async throws {
+        for mode in [Mode.receiptServerError, .receiptNetworkError] {
+            let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+            defer { try? FileManager.default.removeItem(at: directory) }
+            let receiptURL = directory.appendingPathComponent("receipts.json")
+            let connection = try connection()
+            try writeReceipt(at: receiptURL, connection: connection)
+            let transport = Transport(mode)
+            let coordinator = UploadCoordinator(exporter: Exporter(mode: .success), transport: transport,
+                receiptURL: receiptURL, inventoryAttemptStore: inventoryAttemptStore())
+
+            do {
+                _ = try await coordinator.run(json: payload(count: 1), connection: connection, targetRoot: "Root")
+                XCTFail("Expected receipt reconciliation failure")
+            } catch { }
+            XCTAssertTrue(FileManager.default.fileExists(atPath: receiptURL.path))
+            XCTAssertEqual(await transport.inventoryCalls, 0)
+        }
+    }
 
     func testMixedRunKeepsFailureWithCauseAndDoesNotCloseOrDeselectFailedAsset() async throws {
         let (summary, events) = try await run(.put413)
@@ -214,10 +280,10 @@ final class UploadFailureProgressTests: XCTestCase {
         XCTAssertTrue(summary.finalProgress.items.allSatisfy { $0.error?.stage == .folder && $0.error?.httpStatus == 403 })
         let events = Events()
         let receipt = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString).appendingPathComponent("receipts.json")
-        let coordinator = UploadCoordinator(exporter: Exporter(mode: .success), transport: Transport(.inventory), receiptURL: receipt)
+        let coordinator = UploadCoordinator(exporter: Exporter(mode: .success), transport: Transport(.inventory), receiptURL: receipt, inventoryAttemptStore: inventoryAttemptStore())
         do { _ = try await coordinator.run(json: payload(), connection: connection(), progress: { events.receive($0) }); XCTFail("Expected timeout") } catch { }
         XCTAssertEqual(events.progress.last?.items.count, 3)
-        XCTAssertTrue(events.progress.last!.items.allSatisfy { $0.status == .failed && $0.error?.category == .timeout })
+        XCTAssertTrue(events.progress.last!.items.allSatisfy { $0.status == .open && $0.error == nil })
     }
     func testLocalReceiptFailureDoesNotLeaveRowsUploading() async throws {
         let (summary, events) = try await run(.receipt)
@@ -244,7 +310,7 @@ extension UploadFailureProgressTests {
     func testNormalImportStartCreatesProgressBeforeInventory() async throws {
         let events = Events()
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        let coordinator = UploadCoordinator(exporter: Exporter(mode: .success), transport: Transport(.known), receiptURL: directory.appendingPathComponent("receipts.json"))
+        let coordinator = UploadCoordinator(exporter: Exporter(mode: .success), transport: Transport(.known), receiptURL: directory.appendingPathComponent("receipts.json"), inventoryAttemptStore: inventoryAttemptStore())
         let summary = try await coordinator.run(json: payload(), connection: connection(), progress: { events.receive($0) })
         XCTAssertFalse(events.progress.isEmpty)
         XCTAssertEqual(events.progress.first?.items.count, 3)

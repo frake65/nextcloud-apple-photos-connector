@@ -43,4 +43,20 @@ function controllerScenarios(InventoryRepository $repository): void {
     $response = $controller->create();
     $failed = $repository->run('controller-test', $response->getData()['runId']);
     check($response->getStatus() === 400 && $failed['status'] === 'failed' && $failed['source_id'] === null, 'invalid source UUID produces attributable failed run with null source reference');
+
+    $request->params['source']['sourceId'] = '550e8400-e29b-41d4-a716-446655440009';
+    $request->params['assets'] = [['localIdentifier' => 'v2-local', 'cloudIdentifier' => 'v2-cloud', 'mediaType' => 'image', 'filename' => 'v2.jpg', 'creationDate' => null]];
+    $request->headers['Idempotency-Key'] = '550e8400-e29b-41d4-a716-446655440008';
+    $first = $controller->createV2(); $again = $controller->createV2();
+    check($first->getStatus() === 200 && $first->getData() === $again->getData(), 'v2 controller replays exact run and ticket result');
+    $request->params['assets'][0]['filename'] = 'changed.jpg';
+    check($controller->createV2()->getStatus() === 409, 'v2 controller rejects key reuse with changed payload');
+    $request->params['assets'][0]['filename'] = 'v2.jpg';
+    unset($request->headers['Idempotency-Key']);
+    check($controller->createV2()->getStatus() === 400, 'v2 controller requires UUID idempotency key');
+
+    $statusController = new OCA\ApplePhotosConnector\Controller\StatusController($request, $session);
+    $request->headers['Idempotency-Key'] = '550e8400-e29b-41d4-a716-446655440008';
+    $status = $statusController->status()->getData();
+    check($status['status'] === 'ok' && $status['protocols']['inventory'] === 2 && $status['version'] === '0.8.8', 'status exposes inventory v2 capability separately from app version');
 }

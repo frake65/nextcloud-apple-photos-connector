@@ -48,4 +48,32 @@ class InventoryController extends Controller {
             return new JSONResponse(['error' => 'Unable to create inventory run'], 503);
         }
     }
+
+    #[NoAdminRequired]
+    #[NoCSRFRequired]
+    public function createV2(): JSONResponse {
+        $user = $this->userSession->getUser();
+        if ($user === null) { return new JSONResponse(['error' => 'Authentication required'], 401); }
+        if (!$this->request->getHeader('Authorization') || !str_starts_with(strtolower($this->request->getHeader('Authorization')), 'basic ')) {
+            return new JSONResponse(['error' => 'HTTP Basic authentication with an app password required'], 401);
+        }
+        if (strtolower(trim(explode(';', $this->request->getHeader('Content-Type'))[0])) !== 'application/json') {
+            return new JSONResponse(['error' => 'Content-Type application/json required'], 415);
+        }
+        try {
+            $result = $this->service->ingestIdempotent(
+                $user->getUID(), $this->request->getParam('source'), $this->request->getParam('assets'),
+                $this->request->getHeader('Idempotency-Key')
+            );
+            return new JSONResponse($result);
+        } catch (\InvalidArgumentException $error) {
+            return new JSONResponse(['error' => $error->getMessage()], 400);
+        } catch (\OCA\ApplePhotosConnector\Service\InventoryIdempotencyConflict $error) {
+            return new JSONResponse(['error' => 'Idempotency key conflicts with a different request'], 409);
+        } catch (DBException $error) {
+            return new JSONResponse(['error' => 'Inventory processing failed'], 503);
+        } catch (\Throwable) {
+            return new JSONResponse(['error' => 'Inventory processing failed'], 500);
+        }
+    }
 }

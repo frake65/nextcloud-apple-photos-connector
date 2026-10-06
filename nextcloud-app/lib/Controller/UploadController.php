@@ -9,11 +9,13 @@ use OCP\AppFramework\Controller;
 use OCP\AppFramework\Http\Attribute\NoAdminRequired;
 use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
 use OCP\AppFramework\Http\JSONResponse;
+use OCP\Files\NotFoundException;
 use OCP\IRequest;
 use OCP\IUserSession;
+use Psr\Log\LoggerInterface;
 
 class UploadController extends Controller {
-    public function __construct(IRequest $request, private UploadService $service, private IUserSession $userSession, private UploadTargetService $targets) {
+    public function __construct(IRequest $request, private UploadService $service, private IUserSession $userSession, private UploadTargetService $targets, private LoggerInterface $logger) {
         parent::__construct(Application::APP_ID, $request);
     }
     #[NoAdminRequired]
@@ -54,7 +56,15 @@ class UploadController extends Controller {
                 default => 'unknown',
             };
             return new JSONResponse(['error' => $message, 'code' => $code], 400);
-        } catch (\Throwable) {
+        } catch (NotFoundException) {
+            return new JSONResponse(['error' => 'Upload target is missing', 'code' => 'upload_target_missing'], 409);
+        } catch (\Throwable $error) {
+            $this->logger->error('Apple Photos Connector: unable to record upload result', [
+                'exceptionClass' => $error::class,
+                'exceptionCode' => $error->getCode(),
+                'exceptionMessage' => $error->getMessage(),
+                'exception' => $error,
+            ]);
             return new JSONResponse(['error' => 'Unable to record upload result'], 500);
         }
     }

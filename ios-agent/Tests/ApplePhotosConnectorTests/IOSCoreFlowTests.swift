@@ -9,7 +9,24 @@ private actor RetryAttemptCounter {
     var value: Int { attempts }
 }
 
+private actor StartedJobRecorder {
+    private var values: [Int] = []
+    func record(_ value: Int) { values.append(value) }
+    var all: [Int] { values }
+}
+
 final class IOSCoreFlowTests: XCTestCase {
+    func testInventoryBatchesNeverExceed100AndCover201AssetsExactlyOnce() {
+        let plan = IOSInventoryBatching.plan(count: 201)
+        XCTAssertEqual(plan.map { $0.indices.count }, [100, 100, 1])
+        XCTAssertEqual(plan.flatMap(\.indices), Array(0..<201))
+        XCTAssertEqual(Set(plan.flatMap(\.indices)).count, 201)
+        let retryOfFirstTranche = plan[0]
+        XCTAssertEqual(retryOfFirstTranche.idempotencyKey, plan[0].idempotencyKey, "A retry reuses the same tranche plan and key")
+        XCTAssertNotEqual(plan[0].idempotencyKey, plan[1].idempotencyKey)
+        XCTAssertNotEqual(plan[1].idempotencyKey, plan[2].idempotencyKey)
+    }
+
     func testImportPresentationSeparatesTransferAlbumSyncAndCompletion() {
         XCTAssertEqual(ImportPresentationPhase.resolve(phase: .idle, completed: 0, total: 3, isVerifyingCompletedUpload: false), .idle)
         XCTAssertEqual(ImportPresentationPhase.resolve(phase: .uploading, completed: 1, total: 3, isVerifyingCompletedUpload: false), .transferring)
@@ -146,7 +163,8 @@ final class IOSCoreFlowTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: queueURL.path)[.protectionKey] as? FileProtectionType, .completeUntilFirstUserAuthentication)
         try FileManager.default.setAttributes([.protectionKey: FileProtectionType.complete], ofItemAtPath: queueURL.path)
         let migratedQueue = ImportQueueStore(directoryURL: directory)
-        XCTAssertEqual(await migratedQueue.allRuns(), [run])
+        let migratedRuns = await migratedQueue.allRuns()
+        XCTAssertEqual(migratedRuns, [run])
         try await migratedQueue.save(run)
         XCTAssertEqual(try FileManager.default.attributesOfItem(atPath: queueURL.path)[.protectionKey] as? FileProtectionType, .completeUntilFirstUserAuthentication)
         let bindings = BackgroundTaskBindingStore(directoryURL: directory)
@@ -357,6 +375,39 @@ final class IOSCoreFlowTests: XCTestCase {
         XCTAssertEqual(progress.activeFraction, 0.5, accuracy: 0.0001)
     }
 
+    func testImportProgressKeepsOverallAndActiveFileProgressDuringUpload() {
+        var progress = IOSImportProgressAggregation()
+        progress.update(job: 0, sent: 50, total: 100)
+        XCTAssertEqual(progress.fraction, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(progress.activeFraction, 0.5, accuracy: 0.0001)
+        XCTAssertEqual(progress.activeEntries.count, 1)
+        progress.remove(job: 0)
+        XCTAssertTrue(progress.activeEntries.isEmpty)
+    }
+
+    func testHTTP500IsDisplayedAsFailedAssetError() {
+        let error = UploadError.http(500)
+        XCTAssertEqual(error.localizedDescription, "Serveranfrage fehlgeschlagen (HTTP 500).")
+        let prepareFailure = IOSUploadFailure(step: .prepare, status: 500)
+        XCTAssertEqual(prepareFailure.localizedDescription, "Upload-Vorbereitung fehlgeschlagen (HTTP 500).")
+        let putFailure = IOSUploadFailure(step: .webDAVPut, status: 500)
+        XCTAssertEqual(putFailure.localizedDescription, "WebDAV-Übertragung fehlgeschlagen (HTTP 500).")
+        let completeFailure = IOSUploadFailure(step: .complete, status: 500)
+        XCTAssertEqual(completeFailure.localizedDescription, "Upload-Abschluss fehlgeschlagen (HTTP 500).")
+    }
+
+    func testHTTP500KeepsTheOriginatingUploadPhase() {
+        let prepareError = IOSUploadFailure.preserving(step: .prepare, from: UploadError.http(500))
+        XCTAssertEqual(prepareError.localizedDescription, "Upload-Vorbereitung fehlgeschlagen (HTTP 500).")
+        XCTAssertFalse(prepareError.localizedDescription.contains("WebDAV"))
+
+        let putError = IOSUploadFailure.preserving(step: .webDAVPut, from: UploadError.http(500))
+        XCTAssertEqual(putError.localizedDescription, "WebDAV-Übertragung fehlgeschlagen (HTTP 500).")
+
+        let completeError = IOSUploadFailure.preserving(step: .complete, from: UploadError.server(ServerErrorInfo(status: 500)))
+        XCTAssertEqual(completeError.localizedDescription, "Upload-Abschluss fehlgeschlagen (HTTP 500).")
+    }
+
     @MainActor
     func testCompleteVerificationStatusDoesNotHideParallelPut() {
         XCTAssertTrue(IOSForegroundImportCoordinator.isVerifyingCompletedUpload(pendingCompletionCount: 1, activeTransferCount: 0))
@@ -418,6 +469,20 @@ final class IOSCoreFlowTests: XCTestCase {
         await fulfillment(of: [siblingFinished], timeout: 1)
         XCTAssertEqual(results.compactMap(\.result), [1])
         XCTAssertEqual(results.compactMap(\.errorDescription).count, 1)
+    }
+
+    func testFatalHTTP500StopsLaunchingNewJobsButKeepsSiblingTransfers() async throws {
+        let started = StartedJobRecorder()
+        let results = try await IOSAssetJobScheduler.runCollectingFailures(count: 4, maxConcurrent: 2) { index in
+            await started.record(index)
+            if index == 0 { throw UploadError.http(500) }
+            try await Task.sleep(for: .milliseconds(30))
+            return index
+        }
+        let startedJobs = await started.all
+        XCTAssertEqual(startedJobs.sorted(), [0, 1])
+        XCTAssertEqual(results.compactMap(\.result), [1])
+        XCTAssertTrue(results.contains { $0.isFatalServerError })
     }
 
     func testAssetJobSchedulerFailureDoesNotInvokeSiblingCancellationHandler() async throws {
@@ -916,14 +981,16 @@ final class IOSCoreFlowTests: XCTestCase {
         let transport = RecordingInventoryTransport(response: response)
         let connection = try ConnectorConnection(server: "https://cloud.example", user: "alice", password: "app-password")
 
-        let result = try await InventoryCheckClient.check(connection: connection, source: source, assets: [asset], transport: transport)
+        let key = UUID()
+        let result = try await InventoryCheckClient.check(connection: connection, source: source, assets: [asset], idempotencyKey: key, transport: transport)
         let request = await transport.requestSummary()
 
         XCTAssertEqual(result.summary.new, 1)
         XCTAssertEqual(request.method, "POST")
-        XCTAssertTrue(request.path.hasSuffix("/index.php/apps/apple_photos_connector/api/v1/inventory"))
+        XCTAssertTrue(request.path.hasSuffix("/index.php/apps/apple_photos_connector/api/v2/inventory"))
         XCTAssertFalse(request.providedFile)
         XCTAssertTrue(request.body.contains("icloud-asset"))
+        XCTAssertEqual(request.idempotencyKey, key.uuidString.lowercased())
     }
 
     func testInventoryDiagnosticsPreserveInvalidResponseBranches() async throws {
@@ -943,7 +1010,7 @@ final class IOSCoreFlowTests: XCTestCase {
         ]
         for (status, data) in cases {
             do {
-                _ = try await InventoryCheckClient.check(connection: connection, source: source, assets: [asset], transport: StaticInventoryTransport(status: status, data: data))
+                _ = try await InventoryCheckClient.check(connection: connection, source: source, assets: [asset], idempotencyKey: UUID(), transport: StaticInventoryTransport(status: status, data: data))
                 if status != 200 || data != valid { XCTFail("Expected invalid inventory response for status \(status)") }
             } catch let error as InventoryCheckError {
                 XCTAssertEqual(error.localizedDescription, InventoryCheckError.invalidResponse.localizedDescription)
@@ -951,7 +1018,7 @@ final class IOSCoreFlowTests: XCTestCase {
         }
     }
 
-    func testInventoryHTTP400LogsServerErrorThroughProductionPath() async throws {
+    func testInventoryHTTP400LogsMetadataWithoutResponseBody() async throws {
         let key = IOSImportDiagnostics.defaultsKey
         let previous = UserDefaults.standard.object(forKey: key)
         UserDefaults.standard.set(true, forKey: key)
@@ -969,15 +1036,83 @@ final class IOSCoreFlowTests: XCTestCase {
         let body = Data(#"{"runId":"run-12345678","error":"TEST_ERROR"}"#.utf8)
 
         do {
-            _ = try await InventoryCheckClient.check(connection: connection, source: source, assets: [asset], transport: StaticInventoryTransport(status: 400, data: body))
+            _ = try await InventoryCheckClient.check(connection: connection, source: source, assets: [asset], idempotencyKey: UUID(), transport: StaticInventoryTransport(status: 400, data: body))
             XCTFail("Expected HTTP 400 to fail")
         } catch let error as InventoryCheckError {
             XCTAssertEqual(error.localizedDescription, InventoryCheckError.invalidResponse.localizedDescription)
         }
 
         let output = lines.joined(separator: "\n")
-        XCTAssertTrue(output.contains("Inventory HTTP 400"), output)
-        XCTAssertTrue(output.contains("Server error: TEST_ERROR"), output)
+        XCTAssertTrue(output.contains("step=inventory-v2"), output)
+        XCTAssertTrue(output.contains("status=400"), output)
+        XCTAssertTrue(output.contains("bytes=\(body.count)"), output)
+        XCTAssertFalse(output.contains("TEST_ERROR"), output)
+        XCTAssertFalse(output.contains("run-12345678"), output)
+    }
+
+    func testInventoryRequiresAdvertisedProtocolV2WithoutLegacyFallback() async throws {
+        let connection = try ConnectorConnection(server: "https://cloud.example", user: "alice", password: "app-password")
+        let asset = AssetInventory(localIdentifier: "local", cloudIdentifier: "cloud", mediaType: "image", creationDate: nil, filename: "photo.jpg")
+        let transport = RecordingInventoryTransport(response: Data(), statusData: Data(#"{"status":"ok","version":"0.8.7"}"#.utf8))
+        do {
+            _ = try await InventoryCheckClient.check(connection: connection, source: PhotoSource(name: "Test"), assets: [asset], idempotencyKey: UUID(), transport: transport)
+            XCTFail("Expected unsupported protocol")
+        } catch let error as InventoryCheckError {
+            XCTAssertEqual(error.localizedDescription, InventoryCheckError.unsupportedServerProtocol.localizedDescription)
+        }
+        let request = await transport.requestSummary()
+        XCTAssertTrue(request.path.isEmpty, "No v1 or v2 inventory POST may be sent")
+    }
+
+    func testInventoryPreviewAttemptPersistsKeyAndExactPayload() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let sourceID = UUID()
+        let store = InventoryPreviewRequestStore(directoryURL: directory)
+        let first = try await store.prepare(server: "https://example.test", username: "user", sourceID: sourceID, payload: "immutable-selection-A")
+        let retry = try await store.prepare(server: "https://example.test", username: "user", sourceID: sourceID, payload: "immutable-selection-A")
+        XCTAssertEqual(first, retry)
+        let changedSelection = try await InventoryPreviewRequestStore(directoryURL: directory)
+            .prepare(server: "https://example.test", username: "user", sourceID: sourceID, payload: "different-selection-B")
+        XCTAssertNotEqual(first, changedSelection)
+        let relaunched = try await InventoryPreviewRequestStore(directoryURL: directory)
+            .prepare(server: "https://example.test", username: "user", sourceID: sourceID, payload: "immutable-selection-A")
+        XCTAssertEqual(first, relaunched)
+    }
+
+    func testInventoryStatusAuthenticationFailureIsNotUpdateRequired() async throws {
+        let connection = try ConnectorConnection(server: "https://cloud.example", user: "alice", password: "app-password")
+        let asset = AssetInventory(localIdentifier: "local", cloudIdentifier: "cloud", mediaType: "image", creationDate: nil, filename: "photo.jpg")
+        let transport = StaticInventoryTransport(status: 200, data: Data(), statusData: Data(), statusStatus: 401)
+        do {
+            _ = try await InventoryCheckClient.check(connection: connection, source: PhotoSource(name: "Test"), assets: [asset], idempotencyKey: UUID(), transport: transport)
+            XCTFail("Expected authentication failure")
+        } catch let error as InventoryCheckError {
+            XCTAssertEqual(error.localizedDescription, InventoryCheckError.authenticationFailed.localizedDescription)
+        }
+    }
+
+    func testInventoryRetryAfterLostCommittedResponseReusesKeyAndPayload() async throws {
+        let source = PhotoSource(sourceId: UUID(), name: "Apple Photos")
+        let asset = AssetInventory(localIdentifier: "local", cloudIdentifier: "cloud", mediaType: "image", creationDate: nil, filename: "photo.jpg")
+        let payload = try InventoryJSON.encode([asset], source: source)
+        let key = UUID()
+        let transport = IdempotentInventoryTransport()
+        let connection = try ConnectorConnection(server: "https://cloud.example", user: "alice", password: "app-password")
+        do {
+            _ = try await InventoryCheckClient.check(connection: connection, source: source, assets: [asset], idempotencyKey: key, persistedPayload: payload, transport: transport)
+            XCTFail("Expected lost response")
+        } catch let error as InventoryCheckError {
+            XCTAssertEqual(error.localizedDescription, InventoryCheckError.inventoryOutcomeUnknown.localizedDescription)
+        }
+        let replay = try await InventoryCheckClient.check(connection: connection, source: source, assets: [asset], idempotencyKey: key, persistedPayload: payload, transport: transport)
+        let state = await transport.snapshot()
+        XCTAssertEqual(state.commitCount, 1)
+        XCTAssertEqual(state.postCount, 2)
+        XCTAssertEqual(state.keys, [key.uuidString.lowercased(), key.uuidString.lowercased()])
+        XCTAssertEqual(state.payloads, [payload, payload])
+        XCTAssertEqual(replay.runId, "stable-server-run")
+        XCTAssertEqual(replay.assets.first?.upload?.uploadId, "stable-ticket")
     }
 
     func testAlbumInventoryPreservesMembershipAndStableIdentities() throws {
@@ -1060,22 +1195,60 @@ private final class TestPasswordStore: IOSPasswordStore, @unchecked Sendable {
 
 private actor RecordingInventoryTransport: DAVTransport {
     private let response: Data
-    private var captured: (method: String, path: String, providedFile: Bool, body: String) = ("", "", false, "")
+    private let statusData: Data
+    private var captured: (method: String, path: String, providedFile: Bool, body: String, idempotencyKey: String?) = ("", "", false, "", nil)
 
-    init(response: Data) { self.response = response }
+    init(response: Data, statusData: Data = Data(#"{"status":"ok","protocols":{"inventory":2}}"#.utf8)) { self.response = response; self.statusData = statusData }
 
     func send(_ request: URLRequest, file: URL?) async throws -> DAVResponse {
-        captured = (request.httpMethod ?? "", request.url?.path ?? "", file != nil, String(data: request.httpBody ?? Data(), encoding: .utf8) ?? "")
+        if request.url?.path.hasSuffix("/status") == true {
+            return DAVResponse(status: 200, data: statusData)
+        }
+        captured = (request.httpMethod ?? "", request.url?.path ?? "", file != nil, String(data: request.httpBody ?? Data(), encoding: .utf8) ?? "", request.value(forHTTPHeaderField: "Idempotency-Key"))
         return DAVResponse(status: 200, data: response)
     }
 
-    func requestSummary() -> (method: String, path: String, providedFile: Bool, body: String) { captured }
+    func requestSummary() -> (method: String, path: String, providedFile: Bool, body: String, idempotencyKey: String?) { captured }
+}
+
+private actor IdempotentInventoryTransport: DAVTransport {
+    private var storedResponse: Data?
+    private var lostFirstResponse = true
+    private(set) var commitCount = 0
+    private(set) var postCount = 0
+    private(set) var keys: [String] = []
+    private(set) var payloads: [String] = []
+    func send(_ request: URLRequest, file: URL?) async throws -> DAVResponse {
+        let path = request.url?.path ?? ""
+        if path.hasSuffix("/status") { return DAVResponse(status: 200, data: Data(#"{"status":"ok","protocols":{"inventory":2}}"#.utf8)) }
+        if path.hasSuffix("/inventory") {
+            postCount += 1
+            keys.append(request.value(forHTTPHeaderField: "Idempotency-Key") ?? "")
+            payloads.append(String(data: request.httpBody ?? Data(), encoding: .utf8) ?? "")
+            if storedResponse == nil {
+                commitCount += 1
+                storedResponse = Data(#"{"runId":"stable-server-run","summary":{"seen":1,"new":1,"known":0},"assets":[{"cloudIdentifier":"cloud","state":"new","upload":{"uploadId":"stable-ticket","assetId":"42"}}]}"#.utf8)
+            }
+            if lostFirstResponse { lostFirstResponse = false; throw URLError(.timedOut) }
+            return DAVResponse(status: 200, data: storedResponse!)
+        }
+        throw UploadError.invalidResponse
+    }
+    func snapshot() -> (commitCount: Int, postCount: Int, keys: [String], payloads: [String]) { (commitCount, postCount, keys, payloads) }
 }
 
 private struct StaticInventoryTransport: DAVTransport {
     let status: Int
     let data: Data
-    func send(_ request: URLRequest, file: URL?) async throws -> DAVResponse { DAVResponse(status: status, data: data, headers: ["Content-Type": "application/json"]) }
+    let statusData: Data
+    let statusStatus: Int
+    init(status: Int, data: Data, statusData: Data = Data(#"{"status":"ok","protocols":{"inventory":2}}"#.utf8), statusStatus: Int = 200) {
+        self.status = status; self.data = data; self.statusData = statusData; self.statusStatus = statusStatus
+    }
+    func send(_ request: URLRequest, file: URL?) async throws -> DAVResponse {
+        let isStatus = request.url?.path.hasSuffix("/status") == true
+        return DAVResponse(status: isStatus ? statusStatus : status, data: isStatus ? statusData : data, headers: ["Content-Type": "application/json"])
+    }
 }
 
 private actor RecordingAlbumTransport: DAVTransport {

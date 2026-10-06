@@ -3,6 +3,13 @@
 Changes follow the Keep a Changelog categories. This package contains the server
 app; companion macOS changes below are provided for context.
 
+## [0.8.8] - 2026-09-25
+
+### Added
+- Add Inventory protocol v2 capability negotiation and transactional,
+  user-scoped idempotency-key replay for inventory requests. Inventory v1,
+  upload endpoints, and album endpoints remain unchanged.
+
 ## [0.8.7] - 2026-09-24
 
 ### Changed

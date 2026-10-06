@@ -3,6 +3,28 @@ import Darwin
 
 enum UploadDiagnostics {
     static let enabled = ProcessInfo.processInfo.environment["APC_UPLOAD_DIAGNOSTICS"] == "1"
+
+    static func trace(action: String, runID: String, uploadID: String, assetID: String,
+                      http: Int? = nil, code: String? = nil, result: String? = nil, state: String? = nil) {
+        guard enabled else { return }
+        var fields = ["UPLOAD_TRACE", "action=\(action)", "run=\(short(runID))",
+                      "upload=\(short(uploadID))", "asset=\(short(assetID))"]
+        if let http { fields.append("http=\(http)") }
+        if let code { fields.append("code=\(safe(code))") }
+        if let result { fields.append("result=\(safe(result))") }
+        if let state { fields.append("state=\(safe(state))") }
+        print(fields.joined(separator: " "))
+    }
+
+    private static func short(_ value: String) -> String {
+        String(value.prefix(8))
+    }
+
+    private static func safe(_ value: String) -> String {
+        let allowed = value.filter { $0.isASCII && ($0.isLetter || $0.isNumber || $0 == "_" || $0 == "-") }
+        return allowed.isEmpty ? "none" : String(allowed.prefix(32))
+    }
+
     static func log(_ phase: String, bytes: Int64? = nil, count: Int? = nil, retry: Int? = nil, status: Int? = nil) {
         guard enabled else { return }
         var fields = ["phase=\(phase)", "rssBytes=\(rssBytes())"]

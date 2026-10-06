@@ -85,6 +85,22 @@ public enum InventoryJSON {
     }
 }
 
+/// Capability response returned by the stable APC status endpoint.
+public struct APCStatusResponse: Decodable, Sendable {
+    public struct Protocols: Decodable, Sendable {
+        public let inventory: Int?
+    }
+
+    public let status: String?
+    public let app: String?
+    public let version: String?
+    public let protocols: Protocols?
+
+    public var supportsIdempotentInventory: Bool {
+        status == "ok" && (protocols?.inventory ?? 0) >= 2
+    }
+}
+
 public struct ScanSummary: Sendable {
     public let totalAssets: Int
     public let withCloudIdentifier: Int

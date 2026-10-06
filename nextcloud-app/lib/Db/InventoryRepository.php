@@ -50,6 +50,29 @@ class InventoryRepository {
 
     public function insertRun(ImportRun $run): void { $this->insert('apc_import_runs', $run->toRow()); }
 
+    public function inventoryIdempotency(string $user, string $key): ?array {
+        $qb = $this->db->getQueryBuilder();
+        $qb->select('source_id', 'fingerprint', 'result_json')->from('apc_inventory_idempotency')->where(
+            $qb->expr()->eq('user_id', $qb->createNamedParameter($user)),
+            $qb->expr()->eq('idempotency_key', $qb->createNamedParameter($key))
+        );
+        $result = $qb->executeQuery();
+        try { return $result->fetch() ?: null; } finally { $result->closeCursor(); }
+    }
+
+    public function insertInventoryIdempotency(string $user, string $key, string $source, string $fingerprint, string $createdAt): void {
+        $this->insert('apc_inventory_idempotency', ['user_id' => $user, 'idempotency_key' => $key,
+            'source_id' => $source, 'fingerprint' => $fingerprint, 'result_json' => null, 'created_at' => $createdAt]);
+    }
+
+    public function completeInventoryIdempotency(string $user, string $key, string $result): void {
+        $qb = $this->db->getQueryBuilder();
+        $qb->update('apc_inventory_idempotency')->set('result_json', $qb->createNamedParameter($result))->where(
+            $qb->expr()->eq('user_id', $qb->createNamedParameter($user)),
+            $qb->expr()->eq('idempotency_key', $qb->createNamedParameter($key))
+        )->executeStatement();
+    }
+
     public function completeRun(string $user, string $runId, int $seen, int $new, int $known): void {
         if ($this->finishRun($user, $runId, ImportRun::COMPLETED, $seen, $new, $known, null) !== 1) {
             throw new \RuntimeException('Running import run not found');

@@ -7,3 +7,5 @@
 "Übertragung läuft …" = "Transfer in progress …";
 "Die Übertragung läuft weiter." = "The transfer is continuing.";
 "Import abbrechen" = "Cancel transfer";
+"Die Nextcloud-App muss aktualisiert werden, um diese Version des Photos Connectors zu verwenden." = "The Nextcloud app must be updated to use this version of Photos Connector.";
+"Das Ergebnis der Inventarabfrage ist noch unklar. Der Import kann sicher fortgesetzt werden." = "The inventory result is not yet known. The import can be resumed safely.";

@@ -38,8 +38,67 @@ class InventoryService {
         }
     }
 
+    /** Inventory v2 is atomic: reservation, run, tickets, and replay response commit together. */
+    public function ingestIdempotent(string $user, mixed $source, mixed $assets, string $key): array {
+        if ($user === '') { throw new \InvalidArgumentException('Authenticated user required'); }
+        if (!preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iD', $key)) {
+            throw new \InvalidArgumentException('Idempotency-Key must be a UUID');
+        }
+        if (!is_array($source) || !is_array($assets)) { throw new \InvalidArgumentException('source object and assets array required'); }
+        [$normalizedSource, $normalizedAssets] = $this->validator->validate($source, $assets);
+        $key = strtolower($key);
+        $sourceId = $normalizedSource['source_id'];
+        $fingerprint = hash('sha256', json_encode(
+            ['source' => $normalizedSource, 'assets' => $normalizedAssets],
+            JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR
+        ));
+
+        try {
+            return $this->repository->transaction(function () use ($user, $key, $sourceId, $fingerprint, $normalizedSource, $normalizedAssets): array {
+                $existing = $this->repository->inventoryIdempotency($user, $key);
+                if ($existing !== null) { return $this->replayResult($existing, $sourceId, $fingerprint); }
+
+                $now = ImportRun::now();
+                // The unique reservation serializes concurrent requests. It is invisible unless the
+                // whole transaction, including its completed result, commits successfully.
+                $this->repository->insertInventoryIdempotency($user, $key, $sourceId, $fingerprint, $now);
+                $run = ImportRun::start($user, $sourceId, count($normalizedAssets));
+                $this->repository->insertRun($run);
+                $result = $this->processWithinTransaction($user, $normalizedSource, $normalizedAssets, $run);
+                $this->repository->completeInventoryIdempotency($user, $key,
+                    json_encode($result, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES | JSON_THROW_ON_ERROR));
+                return $result;
+            });
+        } catch (\Throwable $error) {
+            // A concurrent winner or an ambiguous commit may have completed the reservation.
+            $existing = $this->repository->inventoryIdempotency($user, $key);
+            if ($existing !== null) {
+                try { return $this->replayResult($existing, $sourceId, $fingerprint); }
+                catch (InventoryIdempotencyConflict $conflict) { throw $conflict; }
+            }
+            throw $error;
+        }
+    }
+
+    private function replayResult(array $existing, string $sourceId, string $fingerprint): array {
+        if (($existing['source_id'] ?? null) !== $sourceId || !hash_equals((string)($existing['fingerprint'] ?? ''), $fingerprint)) {
+            throw new InventoryIdempotencyConflict('Idempotency key conflicts with a different request');
+        }
+        if (!is_string($existing['result_json'] ?? null)) {
+            throw new \RuntimeException('Inventory idempotency result is incomplete');
+        }
+        $result = json_decode($existing['result_json'], true, 512, JSON_THROW_ON_ERROR);
+        if (!is_array($result) || !isset($result['runId'], $result['summary'], $result['assets'])) {
+            throw new \RuntimeException('Stored inventory idempotency result is invalid');
+        }
+        return $result;
+    }
+
     private function process(string $user, array $source, array $assets, ImportRun $run): array {
-        return $this->repository->transaction(function () use ($user, $source, $assets, $run): array {
+        return $this->repository->transaction(fn () => $this->processWithinTransaction($user, $source, $assets, $run));
+    }
+
+    private function processWithinTransaction(string $user, array $source, array $assets, ImportRun $run): array {
             $now = (new \DateTimeImmutable('now', new \DateTimeZone('UTC')))->format('Y-m-d\TH:i:s.u\Z');
             $sourceId = $source['source_id'];
             // A write precedes the asset read: concurrent inventories serialize on this source row.
@@ -101,6 +160,5 @@ class InventoryService {
             // Completion and all source/asset writes belong to exactly the same transaction.
             $this->repository->completeRun($user, $run->runId, $summary['seen'], $summary['new'], $summary['known']);
             return ['runId' => $run->runId, 'summary' => $summary, 'assets' => $response];
-        });
     }
 }

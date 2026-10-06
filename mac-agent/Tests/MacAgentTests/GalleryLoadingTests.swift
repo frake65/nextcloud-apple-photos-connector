@@ -86,6 +86,13 @@ private actor SimulatedPhotoAuthorization: PhotoAuthorizationProviding {
 
 @MainActor
 final class GalleryLoadingTests: XCTestCase {
+    func testGalleryViewportHeightIsAlwaysFinite() {
+        XCTAssertEqual(GalleryLayout.viewportHeight(availableHeight: 360), 360)
+        XCTAssertEqual(GalleryLayout.viewportHeight(availableHeight: 0), GalleryLayout.minimumViewportHeight)
+        XCTAssertEqual(GalleryLayout.viewportHeight(availableHeight: .infinity), GalleryLayout.minimumViewportHeight)
+        XCTAssertEqual(GalleryLayout.viewportHeight(availableHeight: .nan), GalleryLayout.minimumViewportHeight)
+    }
+
     private final class CancelledIDs: @unchecked Sendable {
         private let lock = NSLock()
         private var ids: [Int32] = []

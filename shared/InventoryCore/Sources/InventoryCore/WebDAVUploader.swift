@@ -62,11 +62,16 @@ public final class NetworkTransport: NSObject, DAVTransport, URLSessionTaskDeleg
     private let responseDiagnostics: (@Sendable (DAVResponse) -> Void)?
 
     public override convenience init() {
-        self.init(allowsCellularAccess: true, waitsForConnectivity: false, responseDiagnostics: nil)
+        self.init(allowsCellularAccess: true, waitsForConnectivity: false, responseDiagnostics: { response in
+            NetworkTransport.logDefaultResponseDiagnostics(response)
+        })
     }
 
     public init(allowsCellularAccess: Bool, waitsForConnectivity: Bool, responseDiagnostics: (@Sendable (DAVResponse) -> Void)? = nil) {
         self.responseDiagnostics = responseDiagnostics
+        if ProcessInfo.processInfo.environment["APC_UPLOAD_DIAGNOSTICS"] == "1" {
+            print("APC_UPLOAD_DIAGNOSTIC transport-init responseDiagnostics=\(responseDiagnostics == nil ? "nil" : "set")")
+        }
         let apiConfiguration = URLSessionConfiguration.ephemeral
         apiConfiguration.httpCookieStorage = nil
         apiConfiguration.timeoutIntervalForRequest = Self.timeout(for: .api).request
@@ -142,11 +147,57 @@ public final class NetworkTransport: NSObject, DAVTransport, URLSessionTaskDeleg
         // Preserve all other HTTP errors for normal error handling.
         let expectedExistingDirectory = request.httpMethod == "MKCOL" && response.statusCode == 405
         let davResponse = DAVResponse(status: response.statusCode, data: result.0, headers: headers, requestMethod: request.httpMethod, requestPath: request.url?.path)
+        if ProcessInfo.processInfo.environment["APC_UPLOAD_DIAGNOSTICS"] == "1" {
+            print("APC_UPLOAD_DIAGNOSTIC response-hook method=\(request.httpMethod ?? "?") path=\(request.url?.path ?? "<unknown>") status=\(response.statusCode) responseDiagnostics=\(responseDiagnostics == nil ? "nil" : "set")")
+        }
         responseDiagnostics?(davResponse)
         if response.statusCode >= 400 && !expectedExistingDirectory {
+            if let serverError = Self.structuredServerError(status: response.statusCode, data: result.0) {
+                throw UploadError.server(serverError)
+            }
             throw UploadError.http(response.statusCode)
         }
         return davResponse
+    }
+
+    private struct StructuredServerError: Decodable {
+        let error: String?
+        let code: String?
+        let runId: String?
+    }
+
+    static func structuredServerError(status: Int, data: Data) -> ServerErrorInfo? {
+        guard let body = try? JSONDecoder().decode(StructuredServerError.self, from: data),
+              let code = body.code, !code.isEmpty else { return nil }
+        return ServerErrorInfo(status: status, message: body.error, code: code, runId: body.runId)
+    }
+
+    private static func logDefaultResponseDiagnostics(_ response: DAVResponse) {
+        guard response.status >= 400,
+              ProcessInfo.processInfo.environment["APC_UPLOAD_DIAGNOSTICS"] == "1" else { return }
+        let method = response.requestMethod ?? "?"
+        let path = response.requestPath ?? "<unknown>"
+        let body = boundedDiagnosticBody(response.data)
+        print("APC_UPLOAD_DIAGNOSTIC http-response method=\(method) path=\(path) status=\(response.status) responseBytes=\(response.data.count) responseBody=\(body)")
+    }
+
+    private static func boundedDiagnosticBody(_ data: Data) -> String {
+        guard !data.isEmpty else { return "<empty>" }
+        if let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            var safe: [String: String] = [:]
+            for key in ["error", "code"] {
+                if let value = object[key] as? String { safe[key] = value }
+            }
+            if let json = try? JSONSerialization.data(withJSONObject: safe, options: [.sortedKeys]),
+               let text = String(data: json, encoding: .utf8), !text.isEmpty {
+                return text
+            }
+        }
+        guard var text = String(data: data, encoding: .utf8) else { return "<non-utf8>" }
+        text = text.replacingOccurrences(of: "\\s+", with: " ", options: .regularExpression)
+        let sensitive = "(?i)(authorization|cookie|password|passwd|token|secret|api[-_]?key)\\s*[:=]\\s*[^,; ]+"
+        text = text.replacingOccurrences(of: sensitive, with: "$1=<redacted>", options: .regularExpression)
+        return text.count > 1024 ? String(text.prefix(1024)) + "…<truncated>" : text
     }
 
     private func upload(session: URLSession, request: URLRequest, file: URL, progress: (@Sendable (Int64, Int64) -> Void)?) async throws -> (Data, URLResponse) {
@@ -186,13 +237,15 @@ public struct ServerErrorInfo: Codable, Sendable, Equatable {
 }
 
 public enum UploadError: LocalizedError {
-    case invalidConfiguration, invalidFilename, invalidResponse, networkUnavailable, http(Int), server(ServerErrorInfo), diagnostic(String), collisions
+    case invalidConfiguration, invalidFilename, invalidResponse, networkUnavailable, unsupportedServerProtocol, inventoryOutcomeUnknown, http(Int), server(ServerErrorInfo), diagnostic(String), collisions
     public var errorDescription: String? {
         switch self {
         case .invalidConfiguration: "Gültige HTTPS-Serveradresse und Zugangsdaten erforderlich."
         case .invalidFilename: "Originaldateiname fehlt oder ist für den Upload nicht zulässig."
         case .invalidResponse: "Unerwartete Serverantwort."
         case .networkUnavailable: "Upload wartet auf WLAN."
+        case .unsupportedServerProtocol: "The Nextcloud app must be updated to use this version of Photos Connector."
+        case .inventoryOutcomeUnknown: "The inventory result is unknown; resume the import to reconcile it safely."
         case .http(let code): "Serveranfrage fehlgeschlagen (HTTP \(code))."
         case .server(let error): error.message ?? "Serveranfrage fehlgeschlagen (HTTP \(error.status))."
         case .diagnostic(let detail): detail

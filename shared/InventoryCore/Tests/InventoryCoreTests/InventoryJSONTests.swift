@@ -75,4 +75,16 @@ final class InventoryJSONTests: XCTestCase {
         let response = try JSONDecoder().decode(Response.self, from: Data(#"{"count":1,"albums":[42]}"#.utf8))
         XCTAssertEqual(response.albums, [42])
     }
+
+    func testInventoryProtocolCapabilityIsSeparateFromAppVersion() throws {
+        let capable = try JSONDecoder().decode(APCStatusResponse.self,
+            from: Data(#"{"status":"ok","app":"apple_photos_connector","version":"0.8.8","protocols":{"inventory":2}}"#.utf8))
+        XCTAssertTrue(capable.supportsIdempotentInventory)
+        let legacy = try JSONDecoder().decode(APCStatusResponse.self,
+            from: Data(#"{"status":"ok","app":"apple_photos_connector","version":"99.0.0"}"#.utf8))
+        XCTAssertFalse(legacy.supportsIdempotentInventory)
+        let future = try JSONDecoder().decode(APCStatusResponse.self,
+            from: Data(#"{"status":"ok","protocols":{"inventory":3}}"#.utf8))
+        XCTAssertTrue(future.supportsIdempotentInventory)
+    }
 }
