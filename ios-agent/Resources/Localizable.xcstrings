@@ -1030,6 +1030,7 @@
       }
     },
     "Die Anmeldung konnte nicht abgeschlossen werden." : {
+      "extractionState" : "stale",
       "localizations" : {
         "en" : {
           "stringUnit" : {
@@ -1336,6 +1337,9 @@
           }
         }
       }
+    },
+    "Einstellungen speichern" : {
+
     },
     "Erneut prüfen" : {
       "localizations" : {
@@ -1882,6 +1886,19 @@
           }
         }
       }
+    },
+    "Inventar geprüft: %lld von %lld Assets" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Inventar geprüft: %1$lld von %2$lld Assets"
+          }
+        }
+      }
+    },
+    "Inventarfortschritt" : {
+
     },
     "ios.files.checked" : {
       "comment" : "Inventory progress",
@@ -2633,6 +2650,9 @@
           }
         }
       }
+    },
+    "Übertragungsfortschritt" : {
+
     },
     "Unterbrochene Übertragung" : {
       "extractionState" : "stale",

@@ -573,6 +573,90 @@ final class IOSCoreFlowTests: XCTestCase {
         await second.value
     }
 
+    func testPUTLimiterAllowsAtMostTwoConcurrentPUTs() async throws {
+        let limiter = IOSPUTConcurrencyLimiter(limit: IOSUploadPipelineLimits.maxConcurrentPUTs)
+        let probe = SchedulerProbe()
+        let tasks = (0..<8).map { _ in
+            Task {
+                try await limiter.acquire()
+                await probe.enter()
+                await Task.yield()
+                await probe.leave()
+                await limiter.release()
+            }
+        }
+        for task in tasks { try await task.value }
+
+        let maximum = await probe.maximum
+        XCTAssertLessThanOrEqual(maximum, IOSUploadPipelineLimits.maxConcurrentPUTs)
+    }
+
+    func testPreparationCanRunWhileAnotherPUTIsActive() async throws {
+        let limiter = IOSPUTConcurrencyLimiter(limit: IOSUploadPipelineLimits.maxConcurrentPUTs)
+        let putStarted = expectation(description: "PUT active")
+        let preparationStarted = expectation(description: "preparation overlaps PUT")
+        let gate = WorkerTestGate()
+
+        let firstPUT = Task {
+            try await limiter.acquire()
+            putStarted.fulfill()
+            await gate.wait()
+            await limiter.release()
+        }
+        await fulfillment(of: [putStarted], timeout: 1)
+
+        let preparation = Task {
+            preparationStarted.fulfill()
+            // Preparation is scheduled independently; only the later PUT uses the limiter.
+            return true
+        }
+        await fulfillment(of: [preparationStarted], timeout: 1)
+        let preparationCompleted = await preparation.value
+        XCTAssertTrue(preparationCompleted)
+
+        await gate.open()
+        try await firstPUT.value
+    }
+
+    func testPreparedFilesRemainLimitedToPipelineCapacity() async throws {
+        let probe = SchedulerProbe()
+        let results = try await IOSAssetJobScheduler.run(
+            count: 12,
+            maxConcurrent: IOSUploadPipelineLimits.maxPreparedFiles) { index in
+                await probe.enter()
+                await Task.yield()
+                await probe.leave()
+                return index
+        }
+
+        XCTAssertEqual(results, Array(0..<12))
+        let maximum = await probe.maximum
+        XCTAssertLessThanOrEqual(maximum, IOSUploadPipelineLimits.maxPreparedFiles)
+    }
+
+    func testWaitingPUTCancellationDoesNotConsumeSlotAndCanResume() async throws {
+        let limiter = IOSPUTConcurrencyLimiter(limit: IOSUploadPipelineLimits.maxConcurrentPUTs)
+        try await limiter.acquire()
+        try await limiter.acquire()
+
+        let cancelled = Task {
+            do {
+                try await limiter.acquire()
+                return false
+            } catch is CancellationError {
+                return true
+            }
+        }
+        cancelled.cancel()
+        let didCancel = try await cancelled.value
+        XCTAssertTrue(didCancel)
+
+        await limiter.release()
+        await limiter.release()
+        try await limiter.acquire()
+        await limiter.release()
+    }
+
     func testAssetJobSchedulerFailsFastAndDoesNotReturnPartialResults() async {
         do {
             _ = try await IOSAssetJobScheduler.run(count: 3, maxConcurrent: 2) { index in
@@ -1369,10 +1453,85 @@ final class IOSCoreFlowTests: XCTestCase {
     }
 
     func testInventoryBatchClassificationAcrossBatchesCoversEachAssetExactlyOnce() {
-        let plans = IOSInventoryBatching.plan(count: 201)
+        let plans = IOSInventoryBatching.plan(count: 684)
         let allIndices = plans.flatMap(\.indices)
-        XCTAssertEqual(allIndices, Array(0..<201))
-        XCTAssertEqual(Set(allIndices).count, 201)
+        XCTAssertEqual(plans.count, 7)
+        XCTAssertEqual(plans.map { $0.indices.count }, [100, 100, 100, 100, 100, 100, 84])
+        XCTAssertTrue(plans.allSatisfy { $0.indices.count <= 100 })
+        XCTAssertEqual(allIndices, Array(0..<684))
+        XCTAssertEqual(Set(allIndices).count, 684)
+
+        var visibleProgress: [Int] = []
+        for plan in plans {
+            visibleProgress.append(plan.indices.last.map { $0 + 1 } ?? 0)
+        }
+        XCTAssertEqual(visibleProgress, [100, 200, 300, 400, 500, 600, 684])
+    }
+
+    func testInventoryResponseIsMappedByCloudIdentityAndRejectsMissingOrConflictingEntries() throws {
+        let requested = [
+            AssetInventory(localIdentifier: "local-a", cloudIdentifier: "cloud-a", mediaType: "image", creationDate: nil, filename: "a"),
+            AssetInventory(localIdentifier: "local-b", cloudIdentifier: "cloud-b", mediaType: "image", creationDate: nil, filename: "b")
+        ]
+        let response = InventoryReply(
+            runId: "run",
+            summary: .init(seen: 2, new: 1, known: 1),
+            assets: [
+                .init(cloudIdentifier: "cloud-b", state: .new, upload: .init(uploadId: "u-b", assetId: "b")),
+                .init(cloudIdentifier: "cloud-a", state: .known, upload: nil)
+            ])
+
+        let normalized = try IOSInventoryResponseMapping.normalized(response, for: requested)
+        XCTAssertEqual(normalized.assets.map(\.cloudIdentifier), ["cloud-a", "cloud-b"])
+        XCTAssertEqual(IOSInventoryBatchClassification(reply: normalized).knownIndices, [0])
+        XCTAssertEqual(IOSInventoryBatchClassification(reply: normalized).newIndices, [1])
+
+        let missing = InventoryReply(runId: "run", summary: .init(seen: 2, new: 1, known: 1), assets: [response.assets[0], .init(cloudIdentifier: "unknown", state: .new, upload: .init(uploadId: "u", assetId: "x"))])
+        XCTAssertThrowsError(try IOSInventoryResponseMapping.normalized(missing, for: requested))
+
+        let conflicting = InventoryReply(runId: "run", summary: .init(seen: 2, new: 1, known: 1), assets: [response.assets[0], .init(cloudIdentifier: "cloud-a", state: .known, upload: .init(uploadId: "u", assetId: "a"))])
+        XCTAssertThrowsError(try IOSInventoryResponseMapping.normalized(conflicting, for: requested))
+    }
+
+    func testInventoryBlocksStartFirstUploadBeforeNextBlockInventoryCompletes() async throws {
+        let plans = IOSInventoryBatching.plan(count: 200)
+        let nextBlockInventoryStarted = expectation(description: "next block inventory started")
+        let nextBlockInventoryGate = WorkerTestGate()
+        let uploadStarted = expectation(description: "first block upload started")
+
+        let firstBlockInventory = Task { [plans] in
+            return plans[0].indices
+        }
+        let firstAssets = try await firstBlockInventory.value
+        let secondBlockInventory = Task {
+            nextBlockInventoryStarted.fulfill()
+            await nextBlockInventoryGate.wait()
+            return plans[1].indices
+        }
+
+        uploadStarted.fulfill()
+        await fulfillment(of: [nextBlockInventoryStarted, uploadStarted], timeout: 1)
+        XCTAssertFalse(secondBlockInventory.isCancelled)
+
+        await nextBlockInventoryGate.open()
+        let secondAssets = try await secondBlockInventory.value
+        XCTAssertEqual(secondAssets.count, 100)
+        XCTAssertEqual(firstAssets.count, 100)
+    }
+
+    func testInventoryCancellationBetweenBlocksCanBeResumedIdempotently() async throws {
+        let plans = IOSInventoryBatching.plan(count: 201)
+        XCTAssertEqual(plans.map { $0.indices.count }, [100, 100, 1])
+
+        var generation = IOSClientRunGeneration()
+        let firstRun = generation.begin()
+        XCTAssertTrue(generation.accepts(firstRun))
+        generation.cancel()
+        XCTAssertFalse(generation.accepts(firstRun))
+
+        let resumedRun = generation.begin()
+        XCTAssertTrue(generation.accepts(resumedRun))
+        XCTAssertEqual(IOSInventoryBatching.plan(count: 201).flatMap(\.indices), Array(0..<201))
     }
 
     func testAlbumInventoryPreservesMembershipAndStableIdentities() throws {

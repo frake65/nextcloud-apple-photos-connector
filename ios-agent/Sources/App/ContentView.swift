@@ -1085,11 +1085,18 @@ private struct InventoryReviewScreen: View {
                 } else if presentation == .completed {
                     Text("Übertragung abgeschlossen")
                 } else if presentation != .idle {
-                    ProgressView(value: importer.overallProgress) {
-                        Text(IOSQuantityLocalization.checked(importer.completed, total: importer.total))
+                    if importer.phase == .inventory {
+                        ProgressView(value: importer.total > 0 ? Double(importer.inventoryChecked) / Double(importer.total) : 0) {
+                            Text("Inventar geprüft: \(importer.inventoryChecked) von \(importer.total) Assets")
+                        }
+                            .accessibilityLabel("Inventarfortschritt")
+                    } else {
+                        ProgressView(value: importer.overallProgress) {
+                            Text(IOSQuantityLocalization.checked(importer.completed, total: importer.total))
+                        }
+                            .accessibilityLabel("Übertragungsfortschritt")
                     }
-                        .accessibilityLabel("Gesamtfortschritt")
-                    if presentation != .serverVerification {
+                    if presentation != .serverVerification || !importer.activeTransfers.isEmpty {
                         transferProgressRows
                     }
                     if presentation == .serverVerification {

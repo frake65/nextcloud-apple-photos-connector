@@ -1052,14 +1052,28 @@ final class BackgroundTransferCoordinator: NSObject, URLSessionTaskDelegate, URL
 final class IOSPhaseReportingDAVTransport: DAVTransport, @unchecked Sendable {
     private let base: any DAVTransport
     private let onPUT: (@Sendable () async -> Void)?
-    init(base: any DAVTransport, onPUT: (@Sendable () async -> Void)? = nil) {
+    private let putLimiter: IOSPUTConcurrencyLimiter?
+    init(base: any DAVTransport, putLimiter: IOSPUTConcurrencyLimiter? = nil, onPUT: (@Sendable () async -> Void)? = nil) {
         self.base = base
+        self.putLimiter = putLimiter
         self.onPUT = onPUT
     }
     func send(_ request: URLRequest, file: URL?) async throws -> DAVResponse { try await send(request, file: file, kind: file == nil ? .api : .fileTransfer, progress: nil) }
     func send(_ request: URLRequest, file: URL?, progress: (@Sendable (Int64, Int64) -> Void)?) async throws -> DAVResponse { try await send(request, file: file, kind: file == nil ? .api : .fileTransfer, progress: progress) }
     func send(_ request: URLRequest, file: URL?, kind: DAVRequestKind, progress: (@Sendable (Int64, Int64) -> Void)?) async throws -> DAVResponse {
         guard kind == .fileTransfer, let file else { return try await base.send(request, file: file, kind: kind, progress: progress) }
+        if let putLimiter {
+            try await putLimiter.acquire()
+            await onPUT?()
+            do {
+                let response = try await base.send(request, file: file, kind: kind, progress: progress)
+                await putLimiter.release()
+                return response
+            } catch {
+                await putLimiter.release()
+                throw error
+            }
+        }
         await onPUT?()
         return try await base.send(request, file: file, kind: kind, progress: progress)
     }
@@ -1111,6 +1125,52 @@ struct IOSInventoryBatchClassification: Equatable, Sendable {
     init(reply: InventoryReply) {
         knownIndices = reply.assets.indices.filter { reply.assets[$0].state == .known }
         newIndices = reply.assets.indices.filter { reply.assets[$0].state == .new }
+    }
+}
+
+enum IOSInventoryResponseMapping {
+    static func normalized(_ reply: InventoryReply, for assets: [AssetInventory]) throws -> InventoryReply {
+        guard reply.assets.count == assets.count else { throw InventoryCheckError.invalidResponse }
+
+        let requestedCloudIDs = assets.compactMap(\.cloudIdentifier)
+        guard Set(requestedCloudIDs).count == requestedCloudIDs.count else { throw InventoryCheckError.invalidResponse }
+
+        var byCloudID: [String: InventoryAssetReply] = [:]
+        var localReplies: [InventoryAssetReply] = []
+        for entry in reply.assets {
+            if let cloudIdentifier = entry.cloudIdentifier {
+                guard requestedCloudIDs.contains(cloudIdentifier), byCloudID[cloudIdentifier] == nil else {
+                    throw InventoryCheckError.invalidResponse
+                }
+                byCloudID[cloudIdentifier] = entry
+            } else {
+                localReplies.append(entry)
+            }
+        }
+
+        let localAssets = assets.filter { $0.cloudIdentifier == nil }
+        guard localReplies.count == localAssets.count else { throw InventoryCheckError.invalidResponse }
+
+        var localIndex = 0
+        let ordered = try assets.map { asset -> InventoryAssetReply in
+            let entry: InventoryAssetReply?
+            if let cloudIdentifier = asset.cloudIdentifier {
+                entry = byCloudID.removeValue(forKey: cloudIdentifier)
+            } else {
+                entry = localReplies[localIndex]
+                localIndex += 1
+            }
+            guard let entry else { throw InventoryCheckError.invalidResponse }
+            switch entry.state {
+            case .known:
+                guard entry.upload == nil else { throw InventoryCheckError.invalidResponse }
+            case .new:
+                guard entry.upload != nil else { throw InventoryCheckError.invalidResponse }
+            }
+            return entry
+        }
+        guard byCloudID.isEmpty else { throw InventoryCheckError.invalidResponse }
+        return InventoryReply(runId: reply.runId, summary: reply.summary, assets: ordered)
     }
 }
 
@@ -1357,7 +1417,7 @@ enum InventoryCheckClient {
             IOSImportDiagnostics.log("Inventory validation failed reason=summary-total new=\(decoded.summary.new) known=\(decoded.summary.known) seen=\(decoded.summary.seen)")
             throw InventoryCheckError.invalidResponse
         }
-        return decoded
+        return try IOSInventoryResponseMapping.normalized(decoded, for: assets)
     }
 
     static func logInventoryResponse(_ response: DAVResponse) {
@@ -1575,6 +1635,55 @@ actor IOSImportWorkerLimiter {
     }
 }
 
+enum IOSUploadPipelineLimits {
+    static let maxPreparedFiles = 4
+    static let maxConcurrentPUTs = 2
+}
+
+actor IOSPUTConcurrencyLimiter {
+    private let limit: Int
+    private var active = 0
+    private var waiters: [UUID: CheckedContinuation<Void, Error>] = [:]
+    private var waiterOrder: [UUID] = []
+
+    init(limit: Int = 2) {
+        self.limit = max(1, limit)
+    }
+
+    func acquire() async throws {
+        try Task.checkCancellation()
+        guard active >= limit else {
+            active += 1
+            return
+        }
+        let id = UUID()
+        try await withTaskCancellationHandler(operation: {
+            try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+                waiters[id] = continuation
+                waiterOrder.append(id)
+            }
+        }, onCancel: {
+            Task { await self.cancelWaiter(id) }
+        })
+    }
+
+    func release() {
+        while let id = waiterOrder.first {
+            waiterOrder.removeFirst()
+            guard let waiter = waiters.removeValue(forKey: id) else { continue }
+            waiter.resume()
+            return
+        }
+        active = max(0, active - 1)
+    }
+
+    private func cancelWaiter(_ id: UUID) {
+        guard let waiter = waiters.removeValue(forKey: id) else { return }
+        waiterOrder.removeAll { $0 == id }
+        waiter.resume(throwing: CancellationError())
+    }
+}
+
 /// Foreground-only iOS import.  It deliberately keeps orchestration in the
 /// iOS target while reusing the shared WebDAV uploader and content identity.
 @MainActor
@@ -1583,6 +1692,7 @@ final class IOSForegroundImportCoordinator: ObservableObject {
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var currentFilename: String?
     @Published private(set) var progressCounts = IOSImportProgressCounts()
+    @Published private(set) var inventoryChecked = 0
     var completed: Int { progressCounts.completed }
     @Published private(set) var total = 0
     var uploaded: Int { progressCounts.uploaded }
@@ -1685,7 +1795,7 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                 self?.isWaitingForWiFi = waiting && !IOSTransferNetworkPreferences.useCellularAccess()
             }
         }
-        isWaitingForWiFi = false; phase = .inventory; failure = nil; isServerUnreachableFailure = false; progressCounts = IOSImportProgressCounts(); transferProgress = IOSImportProgressAggregation(); pendingCompletion = []; diagnosticJobPhases = [:]; diagnosticJobAssets = [:]; lastRenderedTransferSlotsSignature = nil; transferSentBytes = 0; transferTotalBytes = 0; total = selection.count
+        isWaitingForWiFi = false; phase = .inventory; failure = nil; isServerUnreachableFailure = false; progressCounts = IOSImportProgressCounts(); inventoryChecked = 0; transferProgress = IOSImportProgressAggregation(); pendingCompletion = []; diagnosticJobPhases = [:]; diagnosticJobAssets = [:]; lastRenderedTransferSlotsSignature = nil; transferSentBytes = 0; transferTotalBytes = 0; total = selection.count
         let targetRootSnapshot = IOSTargetDirectoryPreferences.normalize(targetRoot)
         task = Task { [weak self] in
             guard let self else { return }
@@ -1694,13 +1804,16 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                 let jobIDs = selection.map { _ in UUID() }
                 let inventoryBatches = IOSInventoryBatching.plan(count: selection.count)
                 let batchSelections = inventoryBatches.map { batch in batch.indices.map { selection[$0] } }
-                let workerLimiter = IOSImportWorkerLimiter(limit: 2)
+                let putLimiter = IOSPUTConcurrencyLimiter(limit: IOSUploadPipelineLimits.maxConcurrentPUTs)
                 var uploadTasks: [Task<Void, Error>] = []
                 var inventoriedAssets = Array<AssetInventory?>(repeating: nil, count: selection.count)
                 var inventoryTask = batchSelections.first.map { batchSelection in
                     Task { try await library.inventoryInBackground(for: batchSelection) }
                 }
-                defer { inventoryTask?.cancel() }
+                defer {
+                    inventoryTask?.cancel()
+                    uploadTasks.forEach { $0.cancel() }
+                }
                 for (batchNumber, batch) in inventoryBatches.enumerated() {
                     try Task.checkCancellation()
                     self.setPhase(.inventory)
@@ -1709,7 +1822,12 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                     let batchAssets: [AssetInventory]
                     do {
                         guard let currentInventoryTask = inventoryTask else { throw InventoryCheckError.unavailableAsset }
-                        batchAssets = try await currentInventoryTask.value
+                        batchAssets = try await withTaskCancellationHandler(operation: {
+                            try await currentInventoryTask.value
+                        }, onCancel: {
+                            currentInventoryTask.cancel()
+                        })
+                        guard batchAssets.count == batchSelection.count else { throw InventoryCheckError.invalidResponse }
                         IOSImportDiagnostics.finish("asset-inventory-build[\(batchNumber + 1)]", started: inventoryPhase, detail: "assets=\(batchAssets.count)")
                     } catch {
                         IOSImportDiagnostics.failure("asset-inventory-build[\(batchNumber + 1)]", started: inventoryPhase, error: error)
@@ -1725,7 +1843,10 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                     IOSImportDiagnostics.log("inventory-batch index=\(batchNumber + 1)/\(inventoryBatches.count) assets=\(batchAssets.count)")
                     let reply = try await InventoryCheckClient.check(connection: connection, source: source, assets: batchAssets, batchNumber: batchNumber + 1, transport: importTransport)
                     self.markServerReachable()
-                    let classification = IOSInventoryBatchClassification(reply: reply)
+                    let normalizedReply = try IOSInventoryResponseMapping.normalized(reply, for: batchAssets)
+                    let classification = IOSInventoryBatchClassification(reply: normalizedReply)
+                    inventoryChecked = batch.indices.last.map { $0 + 1 } ?? inventoryChecked
+                    IOSImportDiagnostics.log("inventory.progress checked=\(inventoryChecked) total=\(selection.count) message=Inventar geprüft: \(inventoryChecked) von \(selection.count) Assets")
                     IOSImportDiagnostics.log("inventory-classification batchNumber=\(batchNumber + 1) batchCount=\(inventoryBatches.count) requestAssetCount=\(batchAssets.count) responseKnownCount=\(classification.knownIndices.count) responseNewCount=\(classification.newIndices.count) schedulerAssetCount=\(classification.newIndices.count) bulkUpdateCallCount=1 persistenceWriteCount=1")
                     for index in classification.knownIndices {
                         onAssetCompleted(batchSelection[index].id)
@@ -1744,7 +1865,7 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                                 try await self.runAssetJobs(
                                     selection: batchSelection,
                                     assets: batchAssets,
-                                    reply: reply,
+                                    reply: normalizedReply,
                                     newIndices: newIndices,
                                     library: library,
                                     connection: connection,
@@ -1754,14 +1875,18 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                                     folderCoordinator: folderCoordinator,
                                     clientRunID: clientRunID,
                                     jobIDs: batch.indices.map { jobIDs[$0] },
-                                    workerLimiter: workerLimiter,
+                                    putLimiter: putLimiter,
                                     onAssetCompleted: onAssetCompleted)
                             }
                             uploadTasks.append(uploadTask)
                         })
                 }
                 do {
-                    for uploadTask in uploadTasks { try await uploadTask.value }
+                    try await withTaskCancellationHandler(operation: {
+                        for uploadTask in uploadTasks { try await uploadTask.value }
+                    }, onCancel: {
+                        uploadTasks.forEach { $0.cancel() }
+                    })
                 } catch {
                     uploadTasks.forEach { $0.cancel() }
                     throw error
@@ -1793,29 +1918,26 @@ final class IOSForegroundImportCoordinator: ObservableObject {
         }
     }
 
-    private func runAssetJobs(selection: [GalleryAsset], assets: [AssetInventory], reply: InventoryReply, newIndices: [Int], library: PhotoLibraryModel, connection: ConnectorConnection, source: PhotoSource, targetRoot: String, transport: any DAVTransport, folderCoordinator: WebDAVFolderCoordinator, clientRunID: UUID, jobIDs: [UUID], workerLimiter: IOSImportWorkerLimiter, onAssetCompleted: @escaping @MainActor (String) -> Void) async throws {
+    private func runAssetJobs(selection: [GalleryAsset], assets: [AssetInventory], reply: InventoryReply, newIndices: [Int], library: PhotoLibraryModel, connection: ConnectorConnection, source: PhotoSource, targetRoot: String, transport: any DAVTransport, folderCoordinator: WebDAVFolderCoordinator, clientRunID: UUID, jobIDs: [UUID], putLimiter: IOSPUTConcurrencyLimiter, onAssetCompleted: @escaping @MainActor (String) -> Void) async throws {
         guard newIndices.allSatisfy(selection.indices.contains) else { throw InventoryCheckError.invalidResponse }
         guard jobIDs.count == selection.count else { throw InventoryCheckError.invalidResponse }
         let jobIndices = newIndices
-        IOSImportDiagnostics.log("asset-scheduler START jobs=\(jobIndices.count) new=\(newIndices.count) workerLimit=2")
-        let outcomes = try await IOSAssetJobScheduler.runCollectingFailures(count: jobIndices.count, maxConcurrent: 2) { [weak self] jobIndex in
+        IOSImportDiagnostics.log("asset-scheduler START jobs=\(jobIndices.count) new=\(newIndices.count) preparationLimit=\(IOSUploadPipelineLimits.maxPreparedFiles) putLimit=\(IOSUploadPipelineLimits.maxConcurrentPUTs)")
+        let outcomes = try await IOSAssetJobScheduler.runCollectingFailures(count: jobIndices.count, maxConcurrent: IOSUploadPipelineLimits.maxPreparedFiles) { [weak self] jobIndex in
             guard let self else { throw CancellationError() }
             let index = jobIndices[jobIndex]
             let selected = selection[index]
             let asset = assets[index]
+            guard reply.assets.indices.contains(index) else { throw InventoryCheckError.invalidResponse }
             let entry = reply.assets[index]
             guard await self.isCurrentRun(clientRunID) else { throw CancellationError() }
-            IOSImportDiagnostics.log("upload.queue.dispatch job=\(index + 1) status=waiting-for-slot")
-            await workerLimiter.acquire()
-            IOSImportDiagnostics.log("upload.queue.dispatch job=\(index + 1) status=slot-acquired")
-            defer { Task { await workerLimiter.release() } }
             await self.beginTransfer(job: index, assetID: jobIDs[index].uuidString, asset: selected.asset, filename: asset.filename, mediaType: asset.mediaType)
             IOSImportDiagnostics.log("upload.start asset=\(jobIDs[index].uuidString.prefix(8)) job=\(index + 1) filename=\(asset.filename ?? "<unnamed>")")
             IOSImportDiagnostics.log("asset-job[\(index + 1)] START")
             let started = ContinuousClock.now
             IOSImportDiagnostics.memory(phase: "asset-job-start", asset: jobIDs[index].uuidString, job: index + 1)
             do {
-                let outcome = try await self.runAssetJob(index: index, selected: selected, asset: asset, entry: entry, reply: reply, library: library, connection: connection, source: source, targetRoot: targetRoot, transport: transport, folderCoordinator: folderCoordinator, clientRunID: clientRunID, jobID: jobIDs[index])
+                let outcome = try await self.runAssetJob(index: index, selected: selected, asset: asset, entry: entry, reply: reply, library: library, connection: connection, source: source, targetRoot: targetRoot, transport: transport, folderCoordinator: folderCoordinator, clientRunID: clientRunID, jobID: jobIDs[index], putLimiter: putLimiter)
                 await self.finishTransfer(job: index, assetID: jobIDs[index].uuidString, clientRunID: clientRunID, result: "success")
                 IOSImportDiagnostics.memory(phase: "asset-job-end", asset: jobIDs[index].uuidString, job: index + 1)
                 IOSImportDiagnostics.log("asset-job[\(index + 1)] OK elapsed=\(started.duration(to: .now))")
@@ -1853,7 +1975,7 @@ final class IOSForegroundImportCoordinator: ObservableObject {
         IOSImportDiagnostics.log("asset-scheduler END jobs=\(jobIndices.count) completed=\(outcomes.count)")
     }
 
-    private func runAssetJob(index: Int, selected: GalleryAsset, asset: AssetInventory, entry: InventoryAssetReply, reply: InventoryReply, library: PhotoLibraryModel, connection: ConnectorConnection, source: PhotoSource, targetRoot: String, transport: any DAVTransport, folderCoordinator: WebDAVFolderCoordinator, clientRunID: UUID, jobID: UUID) async throws -> AssetJobOutcome {
+    private func runAssetJob(index: Int, selected: GalleryAsset, asset: AssetInventory, entry: InventoryAssetReply, reply: InventoryReply, library: PhotoLibraryModel, connection: ConnectorConnection, source: PhotoSource, targetRoot: String, transport: any DAVTransport, folderCoordinator: WebDAVFolderCoordinator, clientRunID: UUID, jobID: UUID, putLimiter: IOSPUTConcurrencyLimiter) async throws -> AssetJobOutcome {
         try Task.checkCancellation()
         guard clientRunGeneration.accepts(clientRunID) else { throw CancellationError() }
         guard reply.assets.indices.contains(index) else { throw InventoryCheckError.invalidResponse }
@@ -1912,7 +2034,7 @@ final class IOSForegroundImportCoordinator: ObservableObject {
         let putPhase = IOSImportDiagnostics.start("asset-job[\(index + 1)] webdav-transfer")
         IOSImportDiagnostics.log("upload.put.begin asset=\(queueAssetID.uuidString.prefix(8)) job=\(index + 1) filename=\(exported.filename) expectedBytes=\(identity.bytes) status=active")
         let target: UploadTarget
-        let uploadTransport = IOSPhaseReportingDAVTransport(base: transport) { [weak self] in
+        let uploadTransport = IOSPhaseReportingDAVTransport(base: transport, putLimiter: putLimiter) { [weak self] in
             guard await self?.isCurrentRun(clientRunID) == true else { return }
             await self?.transitionJob(index, to: .put)
         }

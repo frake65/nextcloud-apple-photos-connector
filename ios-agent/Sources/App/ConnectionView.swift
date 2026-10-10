@@ -28,8 +28,8 @@ struct ConnectionView: View {
                     Button("Abbrechen") { model.cancelBrowserLogin() }
                 } else if case .connected = model.loginFlowState {
                     Text("Verbunden als \(model.username)")
-                } else if model.loginFlowState == .failed {
-                    Text("Die Anmeldung konnte nicht abgeschlossen werden.").font(.footnote).foregroundStyle(.red)
+                } else if case .failed(let message) = model.loginFlowState {
+                    Text(message).font(.footnote).foregroundStyle(.red)
                 }
             }
 
@@ -71,6 +71,15 @@ struct ConnectionView: View {
             Section {
                 Text("Das App-Passwort wird im iOS-Schlüsselbund gespeichert. Serveradresse, Benutzername und Source-ID liegen in den App-Einstellungen.")
                     .font(.footnote).foregroundStyle(.secondary)
+                Button("Einstellungen speichern") {
+                    do {
+                        try model.save()
+                        model.saved()
+                    } catch {
+                        model.showSaveError()
+                    }
+                }
+                .disabled(model.password.isEmpty || model.username.isEmpty || model.parsedSourceId == nil)
             }
 
             #if DEBUG

@@ -174,6 +174,7 @@ final class IOSConnectionModel: ObservableObject {
     @Published var isShowingSaveError = false
     private let preferences: IOSConnectionPreferences
     private var loginTask: Task<Void, Never>?
+    private var loginAttemptID = UUID()
     private var validatedConnection: (server: String, username: String, password: String)?
 
     init(preferences: IOSConnectionPreferences = IOSConnectionPreferences()) {
@@ -242,53 +243,82 @@ final class IOSConnectionModel: ObservableObject {
 
     func startBrowserLogin() {
         loginTask?.cancel()
+        let attemptID = UUID()
+        loginAttemptID = attemptID
         loginTask = Task { @MainActor [weak self] in
             guard let self else { return }
             let serverHost = URL(string: server)?.host ?? "invalid"
-            IOSImportDiagnostics.log("login.start host=\(serverHost)")
+            loginLog("login.start host=\(serverHost)")
             loginFlowState = .starting
             do {
                 let service = NextcloudLoginFlowService()
                 let start = try await service.initiate(server: server)
+                guard loginAttemptID == attemptID else { return }
                 let loginHost = start.login.host ?? "unknown"
-                IOSImportDiagnostics.log("browser.open host=\(loginHost)")
+                loginLog("browser.open host=\(loginHost)")
                 guard await UIApplication.shared.open(start.login) else { throw LoginFlowError.network }
+                guard loginAttemptID == attemptID else { return }
                 loginFlowState = .waiting
                 let credentials = try await service.poll(start)
+                guard loginAttemptID == attemptID else { return }
                 let credentialHost = credentials.server.host ?? "unknown"
-                IOSImportDiagnostics.log("credentials.decode.success host=\(credentialHost)")
-                IOSImportDiagnostics.log("canonicalUser.resolve.start")
+                loginLog("credentials.decode.success host=\(credentialHost)")
+                loginLog("canonicalUser.resolve.start")
                 let userID = try await Self.fetchUserID(server: credentials.server, loginName: credentials.loginName, appPassword: credentials.appPassword)
-                IOSImportDiagnostics.log("canonicalUser.resolve.end")
+                guard loginAttemptID == attemptID else { return }
+                loginLog("canonicalUser.resolve.end userIDPresent=true")
                 let connection = try ConnectorConnection(server: credentials.server.absoluteString, authUser: credentials.loginName, davUser: userID, password: credentials.appPassword)
-                IOSImportDiagnostics.log("nextcloud.validation.start")
+                loginLog("nextcloud.validation.start")
                 let validation = await NextcloudConnectionClient(connection: connection).validate()
+                guard loginAttemptID == attemptID else { return }
                 let validationStatus = validation.statusCode.map(String.init) ?? "none"
-                IOSImportDiagnostics.log("nextcloud.validation.end result=\(validation.result) status=\(validationStatus)")
-                guard validation.result == .success else { throw LoginFlowError.http(validation.statusCode ?? 0) }
+                let appValidationStatus = validation.appStatusCode.map(String.init) ?? "none"
+                loginLog("nextcloud.validation.end result=\(validation.result) status=\(validationStatus) appStatus=\(appValidationStatus)")
+                guard validation.result == .success else {
+                    if validation.result == .appMissing {
+                        let message = "Die installierte Nextcloud-App „Photos Connector“ stellt ihre API-Route nicht bereit. Aktiviere oder aktualisiere apple_photos_connector und regeneriere anschließend die Nextcloud-App-Routen."
+                        loginLog("login.failure reason=connector-app-route-missing action=enable-or-update-server-app")
+                        loginFlowState = .failed(message: message)
+                        return
+                    }
+                    throw LoginFlowError.http(validation.appStatusCode ?? validation.statusCode ?? 0)
+                }
                 guard let sourceID = parsedSourceId else { throw UploadError.invalidConfiguration }
-                IOSImportDiagnostics.log("credentials.store.start")
+                loginLog("credentials.store.start")
                 try preferences.save(server: credentials.server.absoluteString, username: credentials.loginName, password: credentials.appPassword, sourceId: sourceID, userId: userID, targetDirectory: targetDirectory)
-                IOSImportDiagnostics.log("credentials.store.end")
+                guard loginAttemptID == attemptID else { return }
+                loginLog("credentials.store.end")
                 server = credentials.server.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                 username = credentials.loginName
                 password = credentials.appPassword
                 userId = userID
                 markConnectionValidated(userID: userID)
                 loginFlowState = .connected(userID: userID)
-            } catch is CancellationError { loginFlowState = .idle }
-            catch LoginFlowError.cancelled { loginFlowState = .idle }
+                loginLog("login.success userIDPresent=true")
+            } catch is CancellationError {
+                guard loginAttemptID == attemptID else { return }
+                loginFlowState = .idle
+            } catch LoginFlowError.cancelled {
+                guard loginAttemptID == attemptID else { return }
+                loginFlowState = .idle
+            }
             catch {
-                let error = error as? LoginFlowError
-                IOSImportDiagnostics.log("login.failure phase=app error=\(error.map(String.init(describing:)) ?? String(describing: type(of: error)))")
-                loginFlowState = .failed
+                guard loginAttemptID == attemptID else { return }
+                loginLog("login.failure phase=app error=\(String(describing: error))")
+                loginFlowState = .failed(message: "Die Anmeldung konnte nicht abgeschlossen werden. Prüfe Serveradresse, Zugangsdaten und die aktivierte Photos-Connector-App.")
             }
         }
     }
 
-    func cancelBrowserLogin() { loginTask?.cancel(); loginTask = nil; loginFlowState = .idle }
+    func cancelBrowserLogin() {
+        loginAttemptID = UUID()
+        loginTask?.cancel()
+        loginTask = nil
+        loginFlowState = .idle
+    }
 
     func disconnect() {
+        loginAttemptID = UUID()
         loginTask?.cancel()
         loginTask = nil
 
@@ -314,11 +344,21 @@ final class IOSConnectionModel: ObservableObject {
         requestWithHeaders.setValue("Basic " + Data("\(loginName):\(appPassword)".utf8).base64EncodedString(), forHTTPHeaderField: "Authorization")
         requestWithHeaders.setValue("true", forHTTPHeaderField: "OCS-APIRequest")
         requestWithHeaders.setValue("application/json", forHTTPHeaderField: "Accept")
+        print("APC LOGIN app canonicalUser.request.start host=\(server.host ?? "unknown") path=\(url.path)")
+        IOSImportDiagnostics.log("canonicalUser.request.start host=\(server.host ?? "unknown") path=\(url.path)")
         let response = try await NetworkTransport().send(requestWithHeaders, file: nil)
+        print("APC LOGIN app canonicalUser.request.response status=\(response.status)")
+        IOSImportDiagnostics.log("canonicalUser.request.response status=\(response.status)")
+        guard (200..<300).contains(response.status) else { throw LoginFlowError.http(response.status) }
         guard let object = try JSONSerialization.jsonObject(with: response.data) as? [String: Any],
               let ocs = object["ocs"] as? [String: Any], let data = ocs["data"] as? [String: Any],
               let id = data["id"] as? String, !id.isEmpty else { throw LoginFlowError.invalidResponse }
         return id
+    }
+
+    private func loginLog(_ message: String) {
+        print("APC LOGIN app \(message)")
+        IOSImportDiagnostics.log(message)
     }
 
     func makeConnection() throws -> ConnectorConnection {
@@ -327,6 +367,7 @@ final class IOSConnectionModel: ObservableObject {
 }
 
 enum IOSLoginFlowState: Equatable {
-    case idle, starting, waiting, failed
+    case idle, starting, waiting
+    case failed(message: String)
     case connected(userID: String)
 }
