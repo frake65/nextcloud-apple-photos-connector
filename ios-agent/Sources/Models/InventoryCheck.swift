@@ -10,6 +10,9 @@ import Network
 import InventoryCore
 import Photos
 
+/// Distinguishes an explicit user decision from Swift task/system cancellation.
+struct IOSUserConfirmedImportAbort: Error, Sendable {}
+
 enum IOSImportDiagnostics {
     private static let processStart = ContinuousClock.now
     private static let errorLogger = Logger(subsystem: "de.applephotosconnector.ios", category: "ImportFailure")
@@ -1516,6 +1519,8 @@ struct IOSAssetJobScheduler {
                         return CollectedResult(index: index, result: try await operation(index), errorDescription: nil, isFatalServerError: false)
                     } catch is CancellationError {
                         throw CancellationError()
+                    } catch is IOSUserConfirmedImportAbort {
+                        throw IOSUserConfirmedImportAbort()
                     } catch {
                         let isFatalServerError: Bool
                         if let failure = error as? IOSUploadFailure {
@@ -1575,11 +1580,27 @@ actor IOSImportWorkerLimiter {
     }
 }
 
+private struct IOSPreparedReconciliationAsset: Sendable {
+    let exported: PhotoLibraryModel.ExportedOriginal
+    let identity: ContentIdentity
+}
+
+private struct IOSReconciliationBatchRetry: Sendable {
+    let batcher: IOSReconciliationBatcher
+    let items: [ReconciliationBatchItem]
+    let signature: String
+
+    func decision(for assetID: String) async throws -> ReconciliationMatchDecision {
+        let results = try await batcher.reconcile(items: items, signature: signature)
+        return results[assetID] ?? .unverified("Der Server lieferte kein vollständiges Batch-Ergebnis.")
+    }
+}
+
 /// Foreground-only iOS import.  It deliberately keeps orchestration in the
 /// iOS target while reusing the shared WebDAV uploader and content identity.
 @MainActor
 final class IOSForegroundImportCoordinator: ObservableObject {
-    enum Phase: Equatable { case idle, inventory, exporting, hashing, preparing, uploading, completing, finished, failed, cancelled }
+    enum Phase: Equatable { case idle, inventory, scanning, exporting, hashing, preparing, uploading, completing, finished, failed, cancelled }
     @Published private(set) var phase: Phase = .idle
     @Published private(set) var currentFilename: String?
     @Published private(set) var progressCounts = IOSImportProgressCounts()
@@ -1592,6 +1613,7 @@ final class IOSForegroundImportCoordinator: ObservableObject {
     @Published private(set) var transferTotalBytes: Int64 = 0
     @Published private(set) var failure: String?
     @Published private(set) var isWaitingForWiFi = false
+    @Published private(set) var reconciliationPrompt: ReconciliationPrompt?
     private var isServerUnreachableFailure = false
     private var task: Task<Void, Never>?
     private var clientRunGeneration = IOSClientRunGeneration()
@@ -1600,6 +1622,7 @@ final class IOSForegroundImportCoordinator: ObservableObject {
     private var diagnosticJobPhases: [Int: (phase: IOSImportJobPhase, started: ContinuousClock.Instant, lane: Int)] = [:]
     private var diagnosticJobAssets: [Int: String] = [:]
     private var lastRenderedTransferSlotsSignature: String?
+    private var reconciliationChoices: [CheckedContinuation<ReconciliationFallbackChoice, Never>] = []
 
     nonisolated static func completedAssetCount(in run: PersistedImportRun) -> Int {
         run.assets.reduce(into: 0) { count, asset in
@@ -1658,6 +1681,10 @@ final class IOSForegroundImportCoordinator: ObservableObject {
         clientRunGeneration.cancel()
         task = nil
         phase = .cancelled
+        reconciliationPrompt = nil
+        let waitingChoices = reconciliationChoices
+        reconciliationChoices.removeAll()
+        waitingChoices.forEach { $0.resume(returning: .technicalCancellation) }
         cancelledTask?.cancel()
         isWaitingForWiFi = false
         pendingCompletion.removeAll()
@@ -1672,7 +1699,7 @@ final class IOSForegroundImportCoordinator: ObservableObject {
         IOSImportDiagnostics.log("cancel swift-task")
     }
 
-    func start(selection: [GalleryAsset], library: PhotoLibraryModel, connection: ConnectorConnection, source: PhotoSource, targetRoot: String, transport: (any DAVTransport)? = nil, onAssetCompleted: @escaping @MainActor (String) -> Void = { _ in }) {
+    func start(selection: [GalleryAsset], library: PhotoLibraryModel, connection: ConnectorConnection, source: PhotoSource, targetRoot: String, reconciliation: ReconciliationConfiguration? = nil, transport: (any DAVTransport)? = nil, onAssetCompleted: @escaping @MainActor (String) -> Void = { _ in }) {
         IOSImportDiagnostics.announceIfEnabled()
         IOSImportDiagnostics.memory(phase: "import-start")
         cancel()
@@ -1691,6 +1718,23 @@ final class IOSForegroundImportCoordinator: ObservableObject {
             guard let self else { return }
             do {
                 let folderCoordinator = WebDAVFolderCoordinator()
+                if let reconciliation {
+                    guard reconciliation.isValid else { throw ReconciliationClientError.invalidResponse }
+                    let client = IOSReconciliationClient(connection: connection, transport: importTransport)
+                    self.setPhase(.scanning)
+                    do {
+                        try await client.requireCapability()
+                        let registered = try await client.folders()
+                        guard reconciliation.folderIDs.allSatisfy({ id in registered.contains { $0.folderId == id && $0.isAvailable } }) else {
+                            throw ReconciliationClientError.unavailable
+                        }
+                        for folderID in reconciliation.folderIDs {
+                            _ = try await client.scan(folderID)
+                        }
+                    } catch {
+                        IOSImportDiagnostics.log("reconciliation preflight unavailable; individual assets will require a user choice")
+                    }
+                }
                 let jobIDs = selection.map { _ in UUID() }
                 let inventoryBatches = IOSInventoryBatching.plan(count: selection.count)
                 let batchSelections = inventoryBatches.map { batch in batch.indices.map { selection[$0] } }
@@ -1740,7 +1784,7 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                         scheduleNew: { newIndices in
                             self.setPhase(.uploading)
                             IOSImportDiagnostics.log("upload.queue.ready batch=\(batchNumber + 1) assets=\(newIndices.count) activeSlots=\(self.transferProgress.activeEntries.count)")
-                            let uploadTask = Task {
+                            if reconciliation != nil {
                                 try await self.runAssetJobs(
                                     selection: batchSelection,
                                     assets: batchAssets,
@@ -1755,9 +1799,29 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                                     clientRunID: clientRunID,
                                     jobIDs: batch.indices.map { jobIDs[$0] },
                                     workerLimiter: workerLimiter,
+                                    reconciliation: reconciliation,
                                     onAssetCompleted: onAssetCompleted)
+                            } else {
+                                let uploadTask = Task {
+                                    try await self.runAssetJobs(
+                                        selection: batchSelection,
+                                        assets: batchAssets,
+                                        reply: reply,
+                                        newIndices: newIndices,
+                                        library: library,
+                                        connection: connection,
+                                        source: source,
+                                        targetRoot: targetRootSnapshot,
+                                        transport: importTransport,
+                                        folderCoordinator: folderCoordinator,
+                                        clientRunID: clientRunID,
+                                        jobIDs: batch.indices.map { jobIDs[$0] },
+                                        workerLimiter: workerLimiter,
+                                        reconciliation: nil,
+                                        onAssetCompleted: onAssetCompleted)
+                                }
+                                uploadTasks.append(uploadTask)
                             }
-                            uploadTasks.append(uploadTask)
                         })
                 }
                 do {
@@ -1793,112 +1857,293 @@ final class IOSForegroundImportCoordinator: ObservableObject {
         }
     }
 
-    private func runAssetJobs(selection: [GalleryAsset], assets: [AssetInventory], reply: InventoryReply, newIndices: [Int], library: PhotoLibraryModel, connection: ConnectorConnection, source: PhotoSource, targetRoot: String, transport: any DAVTransport, folderCoordinator: WebDAVFolderCoordinator, clientRunID: UUID, jobIDs: [UUID], workerLimiter: IOSImportWorkerLimiter, onAssetCompleted: @escaping @MainActor (String) -> Void) async throws {
+    private func runAssetJobs(selection: [GalleryAsset], assets: [AssetInventory], reply: InventoryReply, newIndices: [Int], library: PhotoLibraryModel, connection: ConnectorConnection, source: PhotoSource, targetRoot: String, transport: any DAVTransport, folderCoordinator: WebDAVFolderCoordinator, clientRunID: UUID, jobIDs: [UUID], workerLimiter: IOSImportWorkerLimiter, reconciliation: ReconciliationConfiguration?, onAssetCompleted: @escaping @MainActor (String) -> Void) async throws {
         guard newIndices.allSatisfy(selection.indices.contains) else { throw InventoryCheckError.invalidResponse }
         guard jobIDs.count == selection.count else { throw InventoryCheckError.invalidResponse }
         let jobIndices = newIndices
-        IOSImportDiagnostics.log("asset-scheduler START jobs=\(jobIndices.count) new=\(newIndices.count) workerLimit=2")
-        let outcomes = try await IOSAssetJobScheduler.runCollectingFailures(count: jobIndices.count, maxConcurrent: 2) { [weak self] jobIndex in
-            guard let self else { throw CancellationError() }
-            let index = jobIndices[jobIndex]
-            let selected = selection[index]
-            let asset = assets[index]
-            let entry = reply.assets[index]
-            guard await self.isCurrentRun(clientRunID) else { throw CancellationError() }
-            IOSImportDiagnostics.log("upload.queue.dispatch job=\(index + 1) status=waiting-for-slot")
-            await workerLimiter.acquire()
-            IOSImportDiagnostics.log("upload.queue.dispatch job=\(index + 1) status=slot-acquired")
-            defer { Task { await workerLimiter.release() } }
-            await self.beginTransfer(job: index, assetID: jobIDs[index].uuidString, asset: selected.asset, filename: asset.filename, mediaType: asset.mediaType)
-            IOSImportDiagnostics.log("upload.start asset=\(jobIDs[index].uuidString.prefix(8)) job=\(index + 1) filename=\(asset.filename ?? "<unnamed>")")
-            IOSImportDiagnostics.log("asset-job[\(index + 1)] START")
-            let started = ContinuousClock.now
-            IOSImportDiagnostics.memory(phase: "asset-job-start", asset: jobIDs[index].uuidString, job: index + 1)
-            do {
-                let outcome = try await self.runAssetJob(index: index, selected: selected, asset: asset, entry: entry, reply: reply, library: library, connection: connection, source: source, targetRoot: targetRoot, transport: transport, folderCoordinator: folderCoordinator, clientRunID: clientRunID, jobID: jobIDs[index])
-                await self.finishTransfer(job: index, assetID: jobIDs[index].uuidString, clientRunID: clientRunID, result: "success")
-                IOSImportDiagnostics.memory(phase: "asset-job-end", asset: jobIDs[index].uuidString, job: index + 1)
-                IOSImportDiagnostics.log("asset-job[\(index + 1)] OK elapsed=\(started.duration(to: .now))")
-                return (index, outcome)
-            } catch is CancellationError {
-                await self.finishTransfer(job: index, assetID: jobIDs[index].uuidString, clientRunID: clientRunID, result: "cancelled", error: CancellationError())
-                IOSImportDiagnostics.memory(phase: "asset-job-cancelled", asset: jobIDs[index].uuidString, job: index + 1)
-                throw CancellationError()
-            } catch {
-                await self.finishTransfer(job: index, assetID: jobIDs[index].uuidString, clientRunID: clientRunID, result: "failure", error: error)
-                IOSImportDiagnostics.memory(phase: "asset-job-error", asset: jobIDs[index].uuidString, job: index + 1)
-                IOSImportDiagnostics.log("asset-job[\(index + 1)] ERROR elapsed=\(started.duration(to: .now)) error=\(String(describing: type(of: error)))")
-                throw error
-            }
-        }
         var failures: [String] = []
         var reconciledCount = 0
-        for outcome in outcomes {
-            if let result = outcome.result {
-                self.apply(result.1, job: result.0)
-                onAssetCompleted(selection[result.0].id)
-                if case .reconciled = result.1 { reconciledCount += 1 }
-            } else {
-                var message = outcome.errorDescription ?? "Asset-Import fehlgeschlagen."
-                if outcome.isFatalServerError {
-                    message += " Andere bereits laufende Übertragungen werden noch beendet; der Import wird anschließend angehalten."
+        let groups = reconciliation == nil ? [jobIndices] : IOSReconciliationBatchPlanning.chunks(of: jobIndices)
+        let journal = IOSReconciliationBatchJournal.shared
+        IOSImportDiagnostics.log("asset-scheduler START jobs=\(jobIndices.count) batchLimit=\(reconciliation == nil ? 1 : IOSReconciliationBatchPlanning.maximumAssetCount) uploadWorkerLimit=2")
+        for group in groups {
+            try Task.checkCancellation()
+            var prepared: [Int: IOSPreparedReconciliationAsset] = [:]
+            var decisions: [Int: ReconciliationMatchDecision] = [:]
+            var signature: String?
+            var batchRetry: IOSReconciliationBatchRetry?
+            var allowRetryWithoutSavedBatch = true
+
+            if let reconciliation {
+                let members = try group.map { index -> ReconciliationBatchMember in
+                    guard reply.assets.indices.contains(index), let ticket = reply.assets[index].upload else { throw InventoryCheckError.invalidResponse }
+                    return ReconciliationBatchMember(assetID: ticket.assetId, uploadID: ticket.uploadId)
                 }
-                failures.append(message)
+                let sourceID = source.sourceId.uuidString.lowercased()
+                let batchSignature = IOSReconciliationBatchJournal.signature(sourceID: sourceID, runID: reply.runId,
+                    folderIDs: reconciliation.folderIDs, members: members)
+                _ = try await journal.prepare(signature: batchSignature, members: members)
+                signature = batchSignature
+                var requestItems: [ReconciliationBatchItem] = []
+                do {
+                    for (stageIndex, index) in group.enumerated() {
+                        try Task.checkCancellation()
+                        let payload = try await prepareReconciliationPayload(index: index, stageIndex: stageIndex,
+                            signature: batchSignature, journal: journal, selection: selection[index],
+                            asset: assets[index], library: library, clientRunID: clientRunID, jobID: jobIDs[index])
+                        prepared[index] = payload
+                        guard let ticket = reply.assets[index].upload else { throw InventoryCheckError.invalidResponse }
+                        requestItems.append(ReconciliationBatchItem(assetID: ticket.assetId, uploadID: ticket.uploadId,
+                            bytes: payload.identity.bytes, sha256: payload.identity.sha256))
+                    }
+                    let batcher = IOSReconciliationBatcher(client: IOSReconciliationClient(connection: connection, transport: transport),
+                        sourceID: sourceID, runID: reply.runId, folderIDs: reconciliation.folderIDs, journal: journal)
+                    batchRetry = IOSReconciliationBatchRetry(batcher: batcher, items: requestItems, signature: batchSignature)
+                    let batchResults = try await batcher.reconcile(items: requestItems, signature: batchSignature)
+                    for (offset, index) in group.enumerated() {
+                        let assetID = members[offset].assetID
+                        decisions[index] = batchResults[assetID] ?? .unverified("Der Server lieferte kein vollständiges Batch-Ergebnis.")
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch ReconciliationClientError.pendingBatchConflict {
+                    allowRetryWithoutSavedBatch = false
+                    for index in group {
+                        decisions[index] = .unverified("Ein nicht bestätigter Batch für diese Dateien ist noch gespeichert. Er wird nicht mit neuen Uploadtickets wiederholt. Du kannst normal hochladen oder den Import abbrechen.")
+                    }
+                } catch {
+                    for index in group { decisions[index] = .unverified("Der Batch konnte nicht sicher geprüft werden.") }
+                }
+            }
+
+            let preparedBatch = prepared
+            let decisionsBatch = decisions
+            let retryBatch = batchRetry
+            let retryWithoutSavedBatch = allowRetryWithoutSavedBatch
+            let currentBatchSignature = signature
+            let outcomes: [IOSAssetJobScheduler.CollectedResult<(Int, AssetJobOutcome)>]
+            do {
+                outcomes = try await IOSAssetJobScheduler.runCollectingFailures(count: group.count,
+                    maxConcurrent: IOSReconciliationBatchPlanning.maximumConcurrentUploadCount) { [weak self] jobOffset in
+                guard let self else { throw CancellationError() }
+                let index = group[jobOffset]
+                let selected = selection[index]
+                let asset = assets[index]
+                let entry = reply.assets[index]
+                guard await self.isCurrentRun(clientRunID) else { throw CancellationError() }
+                if decisionsBatch[index] == .exactMatch { return (index, AssetJobOutcome.reconciled) }
+                IOSImportDiagnostics.log("upload.queue.dispatch job=\(index + 1) status=waiting-for-slot")
+                await workerLimiter.acquire()
+                IOSImportDiagnostics.log("upload.queue.dispatch job=\(index + 1) status=slot-acquired")
+                defer { Task { await workerLimiter.release() } }
+                await self.beginTransfer(job: index, assetID: jobIDs[index].uuidString, asset: selected.asset, filename: asset.filename, mediaType: asset.mediaType)
+                IOSImportDiagnostics.log("upload.start asset=\(jobIDs[index].uuidString.prefix(8)) job=\(index + 1) filename=\(asset.filename ?? "<unnamed>")")
+                let started = ContinuousClock.now
+                IOSImportDiagnostics.memory(phase: "asset-job-start", asset: jobIDs[index].uuidString, job: index + 1)
+                do {
+                    let outcome = try await self.runAssetJob(index: index, selected: selected, asset: asset, entry: entry, reply: reply,
+                        library: library, connection: connection, source: source, targetRoot: targetRoot, transport: transport,
+                        folderCoordinator: folderCoordinator, clientRunID: clientRunID, jobID: jobIDs[index],
+                        reconciliation: reconciliation, preparedPayload: preparedBatch[index],
+                        precomputedDecision: decisionsBatch[index], batchRetry: retryBatch,
+                        allowRetryWithoutSavedBatch: retryWithoutSavedBatch,
+                        batchSignature: currentBatchSignature, batchJournal: journal)
+                    await self.finishTransfer(job: index, assetID: jobIDs[index].uuidString, clientRunID: clientRunID, result: "success")
+                    IOSImportDiagnostics.memory(phase: "asset-job-end", asset: jobIDs[index].uuidString, job: index + 1)
+                    IOSImportDiagnostics.log("asset-job[\(index + 1)] OK elapsed=\(started.duration(to: .now))")
+                    return (index, outcome)
+                } catch is CancellationError {
+                    await self.finishTransfer(job: index, assetID: jobIDs[index].uuidString, clientRunID: clientRunID, result: "cancelled", error: CancellationError())
+                    IOSImportDiagnostics.memory(phase: "asset-job-cancelled", asset: jobIDs[index].uuidString, job: index + 1)
+                    throw CancellationError()
+                } catch {
+                    await self.finishTransfer(job: index, assetID: jobIDs[index].uuidString, clientRunID: clientRunID, result: "failure", error: error)
+                    IOSImportDiagnostics.memory(phase: "asset-job-error", asset: jobIDs[index].uuidString, job: index + 1)
+                    IOSImportDiagnostics.log("asset-job[\(index + 1)] ERROR elapsed=\(started.duration(to: .now)) error=\(String(describing: type(of: error)))")
+                    throw error
+                }
+                }
+            } catch is IOSUserConfirmedImportAbort {
+                // The throwing task group has joined its workers. User intent was
+                // persisted before cancellation; local staging is now safe to release.
+                if let signature { try await journal.releaseUserAbortedStaging(signature: signature) }
+                throw CancellationError()
+            }
+            if outcomes.allSatisfy({ $0.result != nil }), let signature { try? await journal.complete(signature: signature) }
+            for outcome in outcomes {
+                if let result = outcome.result {
+                    self.apply(result.1, job: result.0)
+                    onAssetCompleted(selection[result.0].id)
+                    if case .reconciled = result.1 { reconciledCount += 1 }
+                } else {
+                    var message = outcome.errorDescription ?? "Asset-Import fehlgeschlagen."
+                    if outcome.isFatalServerError {
+                        message += " Andere bereits laufende Übertragungen werden noch beendet; der Import wird anschließend angehalten."
+                    }
+                    failures.append(message)
+                }
             }
         }
         self.markReconciled(count: reconciledCount)
         if let firstFailure = failures.first {
             throw UploadError.diagnostic(firstFailure)
         }
-        IOSImportDiagnostics.log("asset-scheduler END jobs=\(jobIndices.count) completed=\(outcomes.count)")
+        IOSImportDiagnostics.log("asset-scheduler END jobs=\(jobIndices.count) completed=\(jobIndices.count)")
     }
 
-    private func runAssetJob(index: Int, selected: GalleryAsset, asset: AssetInventory, entry: InventoryAssetReply, reply: InventoryReply, library: PhotoLibraryModel, connection: ConnectorConnection, source: PhotoSource, targetRoot: String, transport: any DAVTransport, folderCoordinator: WebDAVFolderCoordinator, clientRunID: UUID, jobID: UUID) async throws -> AssetJobOutcome {
+    private func prepareReconciliationPayload(index: Int, stageIndex: Int, signature: String,
+        journal: IOSReconciliationBatchJournal, selection: GalleryAsset, asset: AssetInventory,
+        library: PhotoLibraryModel, clientRunID: UUID, jobID: UUID) async throws -> IOSPreparedReconciliationAsset {
+        try Task.checkCancellation()
+        guard clientRunGeneration.accepts(clientRunID) else { throw CancellationError() }
+        IOSImportDiagnostics.log("asset-job[\(index + 1)] resource-selection START")
+        IOSImportDiagnostics.memory(phase: "photo-export-start", asset: jobID.uuidString, job: index + 1)
+        let exportPhase = IOSImportDiagnostics.start("asset-job[\(index + 1)] photo-original-export")
+        let temporary: PhotoLibraryModel.ExportedOriginal
+        do {
+            temporary = try await library.exportOriginal(for: selection, diagnosticAssetID: jobID.uuidString, diagnosticJob: index + 1) { [weak self] phase in
+                guard await self?.isCurrentRun(clientRunID) == true else { return }
+                await self?.transitionJob(index, to: phase)
+            }
+            IOSImportDiagnostics.memory(phase: "photo-export-end", asset: jobID.uuidString, job: index + 1)
+            IOSImportDiagnostics.finish("asset-job[\(index + 1)] photo-original-export", started: exportPhase, detail: "bytes=pending")
+        } catch {
+            IOSImportDiagnostics.failure("asset-job[\(index + 1)] photo-original-export", started: exportPhase, error: error)
+            throw error
+        }
+        defer { try? FileManager.default.removeItem(at: temporary.url.deletingLastPathComponent()) }
+        try Task.checkCancellation()
+        transitionJob(index, to: .hashing)
+        let stagedURL = try await journal.stage(signature: signature, index: stageIndex, sourceURL: temporary.url)
+        let staged = PhotoLibraryModel.ExportedOriginal(url: stagedURL, filename: temporary.filename, resourceType: temporary.resourceType)
+        let hashPhase = IOSImportDiagnostics.start("asset-job[\(index + 1)] sha256")
+        IOSImportDiagnostics.memory(phase: "sha256-start", asset: jobID.uuidString, job: index + 1)
+        let identity: ContentIdentity
+        do {
+            let hashTask = Task.detached { try ContentIdentity.read(staged.url) }
+            identity = try await withTaskCancellationHandler { try await hashTask.value } onCancel: { hashTask.cancel() }
+            IOSImportDiagnostics.memory(phase: "sha256-end", asset: jobID.uuidString, job: index + 1)
+            IOSImportDiagnostics.finish("asset-job[\(index + 1)] sha256", started: hashPhase, detail: "bytes=\(identity.bytes)")
+        } catch {
+            IOSImportDiagnostics.failure("asset-job[\(index + 1)] sha256", started: hashPhase, error: error)
+            throw error
+        }
+        try Task.checkCancellation()
+        guard clientRunGeneration.accepts(clientRunID) else { throw CancellationError() }
+        return IOSPreparedReconciliationAsset(exported: staged, identity: identity)
+    }
+
+    private func runAssetJob(index: Int, selected: GalleryAsset, asset: AssetInventory, entry: InventoryAssetReply, reply: InventoryReply, library: PhotoLibraryModel, connection: ConnectorConnection, source: PhotoSource, targetRoot: String, transport: any DAVTransport, folderCoordinator: WebDAVFolderCoordinator, clientRunID: UUID, jobID: UUID, reconciliation: ReconciliationConfiguration?, preparedPayload: IOSPreparedReconciliationAsset? = nil, precomputedDecision: ReconciliationMatchDecision? = nil, batchRetry: IOSReconciliationBatchRetry? = nil, allowRetryWithoutSavedBatch: Bool = true, batchSignature: String? = nil, batchJournal: IOSReconciliationBatchJournal? = nil) async throws -> AssetJobOutcome {
         try Task.checkCancellation()
         guard clientRunGeneration.accepts(clientRunID) else { throw CancellationError() }
         guard reply.assets.indices.contains(index) else { throw InventoryCheckError.invalidResponse }
         let queueAssetID = jobID
         if entry.state == .known { throw InventoryCheckError.invalidResponse }
         guard let ticket = entry.upload else { throw InventoryCheckError.invalidResponse }
-        IOSImportDiagnostics.log("asset-job[\(index + 1)] resource-selection START")
-        IOSImportDiagnostics.memory(phase: "photo-export-start", asset: queueAssetID.uuidString, job: index + 1)
-        let exportPhase = IOSImportDiagnostics.start("asset-job[\(index + 1)] photo-original-export")
+        var temporaryDirectory: URL?
         let exported: PhotoLibraryModel.ExportedOriginal
-        do { exported = try await library.exportOriginal(for: selected, diagnosticAssetID: queueAssetID.uuidString, diagnosticJob: index + 1) { [weak self] phase in
-            guard await self?.isCurrentRun(clientRunID) == true else { return }
-            await self?.transitionJob(index, to: phase)
-        }; IOSImportDiagnostics.memory(phase: "photo-export-end", asset: queueAssetID.uuidString, job: index + 1); IOSImportDiagnostics.finish("asset-job[\(index + 1)] photo-original-export", started: exportPhase, detail: "bytes=pending") }
-        catch { IOSImportDiagnostics.failure("asset-job[\(index + 1)] photo-original-export", started: exportPhase, error: error); throw error }
-        defer { try? FileManager.default.removeItem(at: exported.url.deletingLastPathComponent()) }
+        let identity: ContentIdentity
+        if let preparedPayload {
+            exported = preparedPayload.exported
+            identity = preparedPayload.identity
+        } else {
+            IOSImportDiagnostics.log("asset-job[\(index + 1)] resource-selection START")
+            IOSImportDiagnostics.memory(phase: "photo-export-start", asset: queueAssetID.uuidString, job: index + 1)
+            let exportPhase = IOSImportDiagnostics.start("asset-job[\(index + 1)] photo-original-export")
+            do {
+                exported = try await library.exportOriginal(for: selected, diagnosticAssetID: queueAssetID.uuidString, diagnosticJob: index + 1) { [weak self] phase in
+                    guard await self?.isCurrentRun(clientRunID) == true else { return }
+                    await self?.transitionJob(index, to: phase)
+                }
+                temporaryDirectory = exported.url.deletingLastPathComponent()
+                IOSImportDiagnostics.memory(phase: "photo-export-end", asset: queueAssetID.uuidString, job: index + 1)
+                IOSImportDiagnostics.finish("asset-job[\(index + 1)] photo-original-export", started: exportPhase, detail: "bytes=pending")
+            } catch {
+                IOSImportDiagnostics.failure("asset-job[\(index + 1)] photo-original-export", started: exportPhase, error: error)
+                throw error
+            }
+            try Task.checkCancellation()
+            guard clientRunGeneration.accepts(clientRunID) else { throw CancellationError() }
+            transitionJob(index, to: .hashing)
+            let hashPhase = IOSImportDiagnostics.start("asset-job[\(index + 1)] sha256")
+            IOSImportDiagnostics.memory(phase: "sha256-start", asset: queueAssetID.uuidString, job: index + 1)
+            do {
+                let hashTask = Task.detached {
+                    #if DEBUG
+                    return try ContentIdentity.read(exported.url) { event in
+                        switch event {
+                        case .begin: IOSImportDiagnostics.memory(phase: "sha256-read-begin", asset: queueAssetID.uuidString, job: index + 1)
+                        case .progress(let bytes): IOSImportDiagnostics.memory(phase: "sha256-progress", asset: queueAssetID.uuidString, job: index + 1, readMiB: Double(bytes) / (1024.0 * 1024.0))
+                        case .end: IOSImportDiagnostics.memory(phase: "sha256-read-end", asset: queueAssetID.uuidString, job: index + 1)
+                        }
+                    }
+                    #else
+                    return try ContentIdentity.read(exported.url)
+                    #endif
+                }
+                identity = try await withTaskCancellationHandler { try await hashTask.value } onCancel: { hashTask.cancel() }
+                IOSImportDiagnostics.memory(phase: "sha256-end", asset: queueAssetID.uuidString, job: index + 1)
+                IOSImportDiagnostics.finish("asset-job[\(index + 1)] sha256", started: hashPhase, detail: "bytes=\(identity.bytes)")
+            } catch {
+                IOSImportDiagnostics.failure("asset-job[\(index + 1)] sha256", started: hashPhase, error: error)
+                throw error
+            }
+        }
+        defer { if let temporaryDirectory { try? FileManager.default.removeItem(at: temporaryDirectory) } }
         try Task.checkCancellation()
         guard clientRunGeneration.accepts(clientRunID) else { throw CancellationError() }
-        transitionJob(index, to: .hashing)
-        let hashPhase = IOSImportDiagnostics.start("asset-job[\(index + 1)] sha256"); IOSImportDiagnostics.memory(phase: "sha256-start", asset: queueAssetID.uuidString, job: index + 1)
-        let identity: ContentIdentity
-        do {
-            let hashTask = Task.detached {
-                #if DEBUG
-                return try ContentIdentity.read(exported.url) { event in
-                    switch event {
-                    case .begin: IOSImportDiagnostics.memory(phase: "sha256-read-begin", asset: queueAssetID.uuidString, job: index + 1)
-                    case .progress(let bytes): IOSImportDiagnostics.memory(phase: "sha256-progress", asset: queueAssetID.uuidString, job: index + 1, readMiB: Double(bytes) / (1024.0 * 1024.0))
-                    case .end: IOSImportDiagnostics.memory(phase: "sha256-read-end", asset: queueAssetID.uuidString, job: index + 1)
+        if let reconciliation {
+            let client = IOSReconciliationClient(connection: connection, transport: transport)
+            var decision = precomputedDecision ?? .unverified("Die Prüfung ist fehlgeschlagen oder der Server unterstützt sie nicht.")
+            if precomputedDecision == nil {
+                do {
+                    decision = try await client.reconcile(sourceID: source.sourceId.uuidString.lowercased(), runID: reply.runId,
+                        assetID: ticket.assetId, uploadID: ticket.uploadId, bytes: identity.bytes, sha256: identity.sha256,
+                        folderIDs: reconciliation.folderIDs)
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    decision = .unverified("Die Prüfung ist fehlgeschlagen oder der Server unterstützt sie nicht.")
+                }
+            }
+            while let reason = decision.unverifiedMessage {
+                let choice = await requestReconciliationChoice(reason,
+                    allowsRetry: decision.allowsRetryWithCurrentBatch && (batchRetry != nil || allowRetryWithoutSavedBatch))
+                switch choice {
+                case .upload:
+                    decision = .upload
+                case .cancel:
+                    if let batchSignature, let batchJournal {
+                        do { try await batchJournal.markUserAbort(signature: batchSignature) }
+                        catch {
+                            // Preserve files when we cannot durably record the user's intent.
+                        }
+                    }
+                    throw IOSUserConfirmedImportAbort()
+                case .technicalCancellation:
+                    throw CancellationError()
+                case .retry:
+                    do {
+                        for folderID in reconciliation.folderIDs { _ = try await client.scan(folderID) }
+                        if let batchRetry {
+                            decision = try await batchRetry.decision(for: ticket.assetId)
+                        } else {
+                            decision = try await client.reconcile(sourceID: source.sourceId.uuidString.lowercased(), runID: reply.runId,
+                                assetID: ticket.assetId, uploadID: ticket.uploadId, bytes: identity.bytes, sha256: identity.sha256,
+                                folderIDs: reconciliation.folderIDs)
+                        }
+                    } catch is CancellationError {
+                        throw CancellationError()
+                    } catch {
+                        decision = .unverified("Der Scan konnte nicht abgeschlossen werden.")
                     }
                 }
-                #else
-                return try ContentIdentity.read(exported.url)
-                #endif
             }
-            identity = try await withTaskCancellationHandler {
-                try await hashTask.value
-            } onCancel: {
-                hashTask.cancel()
+            if case .exactMatch = decision {
+                transitionJob(index, to: .reconciliation)
+                return .reconciled
             }
-            IOSImportDiagnostics.memory(phase: "sha256-end", asset: queueAssetID.uuidString, job: index + 1); IOSImportDiagnostics.finish("asset-job[\(index + 1)] sha256", started: hashPhase, detail: "bytes=\(identity.bytes)")
         }
-        catch { IOSImportDiagnostics.failure("asset-job[\(index + 1)] sha256", started: hashPhase, error: error); throw error }
-        try Task.checkCancellation()
-        guard clientRunGeneration.accepts(clientRunID) else { throw CancellationError() }
         let date = selected.creationDate
         guard let uploadPath = IOSUploadPath.folder(base: targetRoot, date: date) else { throw UploadError.invalidConfiguration }
         let folder = uploadPath.folder
@@ -1971,6 +2216,20 @@ final class IOSForegroundImportCoordinator: ObservableObject {
 
     private func isCurrentRun(_ clientRunID: UUID) -> Bool {
         clientRunGeneration.accepts(clientRunID)
+    }
+
+    private func requestReconciliationChoice(_ message: String, allowsRetry: Bool) async -> ReconciliationFallbackChoice {
+        if reconciliationPrompt == nil { reconciliationPrompt = ReconciliationPrompt(message: message, allowsRetry: allowsRetry) }
+        return await withCheckedContinuation { continuation in
+            reconciliationChoices.append(continuation)
+        }
+    }
+
+    func resolveReconciliationPrompt(_ choice: ReconciliationFallbackChoice) {
+        reconciliationPrompt = nil
+        let waitingChoices = reconciliationChoices
+        reconciliationChoices.removeAll()
+        waitingChoices.forEach { $0.resume(returning: choice) }
     }
 
     private func transitionJob(_ job: Int, to phase: IOSImportJobPhase) {

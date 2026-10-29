@@ -1076,6 +1076,470 @@ final class IOSCoreFlowTests: XCTestCase {
         XCTAssertNotNil(reply.assets[1].upload)
     }
 
+    func testReconciliationOnlySkipsConfirmedExactLinkedMatch() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        let transport = SequenceReconciliationTransport(responses: [Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"match","reason":"exact_match","linked":true,"coverage":{"folders":[{"folderId":1,"state":"complete-current"}]}}]}"#.utf8)])
+        let client = IOSReconciliationClient(connection: connection, transport: transport)
+        let result = try await client.reconcile(sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", assetID: "7", uploadID: "ticket", bytes: 3, sha256: String(repeating: "a", count: 64), folderIDs: [1])
+        XCTAssertEqual(result, .exactMatch)
+    }
+
+    func testReconciliationNoMatchRequiresEveryFolderCompleteAndCurrent() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        let complete = Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"no_match","reason":"no_exact_match","coverage":{"folders":[{"folderId":1,"state":"complete-current"}]}}]}"#.utf8)
+        let stale = Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"no_match","reason":"no_exact_match","coverage":{"folders":[{"folderId":1,"state":"complete-current"},{"folderId":2,"state":"incomplete"}]}}]}"#.utf8)
+        let first = try await IOSReconciliationClient(connection: connection, transport: SequenceReconciliationTransport(responses: [complete]))
+            .reconcile(sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", assetID: "7", uploadID: "ticket", bytes: 3, sha256: String(repeating: "a", count: 64), folderIDs: [1])
+        let second = try await IOSReconciliationClient(connection: connection, transport: SequenceReconciliationTransport(responses: [stale]))
+            .reconcile(sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", assetID: "7", uploadID: "ticket", bytes: 3, sha256: String(repeating: "a", count: 64), folderIDs: [1, 2])
+        XCTAssertEqual(first, .upload)
+        guard case .unverified = second else { return XCTFail("incomplete coverage must be unverified") }
+    }
+
+    func testReconciliationTransportRetryUsesSameIdempotencyKey() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        let response = Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"match","reason":"exact_match","linked":true,"coverage":{"folders":[{"folderId":1,"state":"complete-current"}]}}]}"#.utf8)
+        let transport = SequenceReconciliationTransport(responses: [response], failuresBeforeSuccess: 1)
+        let result = try await IOSReconciliationClient(connection: connection, transport: transport).reconcile(
+            sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", assetID: "7", uploadID: "ticket", bytes: 3,
+            sha256: String(repeating: "a", count: 64), folderIDs: [1], idempotencyKey: UUID(uuidString: "550e8400-e29b-41d4-a716-446655440002")!)
+        XCTAssertEqual(result, .exactMatch)
+        let captured = await transport.capturedKeys()
+        XCTAssertEqual(captured.count, 2)
+        XCTAssertEqual(captured[0], captured[1])
+    }
+
+    func testMalformedOrUnverifiedReconciliationNeverSkips() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        for response in [Data("{}".utf8), Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"match","reason":"exact_match","linked":false}]}"#.utf8), Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"unverified","reason":"catalog_expired"}]}"#.utf8)] {
+            let result = try await IOSReconciliationClient(connection: connection, transport: SequenceReconciliationTransport(responses: [response]))
+                .reconcile(sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", assetID: "7", uploadID: "ticket", bytes: 3, sha256: String(repeating: "a", count: 64), folderIDs: [1])
+            guard case .unverified = result else { return XCTFail("invalid response must not skip") }
+        }
+    }
+
+    func testReconciliationBatchReturnsIndependentMixedDecisions() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        let response = Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"match","reason":"exact_match","linked":true,"coverage":{"folders":[{"folderId":1,"state":"complete-current"}]}},{"assetId":"8","decision":"no_match","reason":"no_exact_match","coverage":{"folders":[{"folderId":1,"state":"complete-current"}]}}]}"#.utf8)
+        let client = IOSReconciliationClient(connection: connection, transport: SequenceReconciliationTransport(responses: [response]))
+        let items = [ReconciliationBatchItem(assetID: "7", uploadID: "ticket-7", bytes: 3, sha256: String(repeating: "a", count: 64)),
+                     ReconciliationBatchItem(assetID: "8", uploadID: "ticket-8", bytes: 4, sha256: String(repeating: "b", count: 64))]
+        let decisions = try await client.reconcileBatch(sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", items: items, folderIDs: [1])
+        XCTAssertEqual(decisions["7"], .exactMatch)
+        XCTAssertEqual(decisions["8"], .upload)
+    }
+
+    func testReconciliationBatchItemFailureRemainsUnverifiedWithoutAffectingPeer() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        let response = Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"match","reason":"exact_match","linked":true,"coverage":{"folders":[{"folderId":1,"state":"complete-current"}]}},{"assetId":"8","decision":"unverified","reason":"upload_ticket_unavailable"}]}"#.utf8)
+        let items = [ReconciliationBatchItem(assetID: "7", uploadID: "ticket-7", bytes: 3, sha256: String(repeating: "a", count: 64)),
+                     ReconciliationBatchItem(assetID: "8", uploadID: "bad-ticket", bytes: 4, sha256: String(repeating: "b", count: 64))]
+        let decisions = try await IOSReconciliationClient(connection: connection, transport: SequenceReconciliationTransport(responses: [response]))
+            .reconcileBatch(sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", items: items, folderIDs: [1])
+        XCTAssertEqual(decisions["7"], .exactMatch)
+        guard case .unverifiedRequiresFreshInventory(let message)? = decisions["8"] else {
+            return XCTFail("an item-level ticket error must remain unverified and require fresh inventory")
+        }
+        XCTAssertTrue(message.contains("Uploadticket"))
+        XCTAssertFalse(decisions["8"]?.allowsRetryWithCurrentBatch ?? true)
+    }
+
+    func testReconciliationBatchRejectsPartialDuplicateAndInvalidResponsesAsWhole() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        let items = [ReconciliationBatchItem(assetID: "7", uploadID: "ticket-7", bytes: 3, sha256: String(repeating: "a", count: 64)),
+                     ReconciliationBatchItem(assetID: "8", uploadID: "ticket-8", bytes: 4, sha256: String(repeating: "b", count: 64))]
+        for response in [Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"match","reason":"exact_match","linked":true}]}"#.utf8),
+                         Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"match","reason":"exact_match","linked":true},{"assetId":"7","decision":"match","reason":"exact_match","linked":true}]}"#.utf8),
+                         Data("{}".utf8)] {
+            let decisions = try await IOSReconciliationClient(connection: connection, transport: SequenceReconciliationTransport(responses: [response]))
+                .reconcileBatch(sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", items: items, folderIDs: [1])
+            XCTAssertEqual(decisions.count, 2)
+            for decision in decisions.values { guard case .unverified = decision else { return XCTFail("partial or malformed batch must invalidate every result") } }
+        }
+        let duplicateInput = try await IOSReconciliationClient(connection: connection, transport: SequenceReconciliationTransport(responses: []))
+            .reconcileBatch(sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", items: [items[0], ReconciliationBatchItem(assetID: "7", uploadID: "other-ticket", bytes: 3, sha256: String(repeating: "a", count: 64))], folderIDs: [1])
+        XCTAssertEqual(duplicateInput.count, 1)
+        guard case .unverified? = duplicateInput["7"] else { return XCTFail("duplicate input asset must be unverified") }
+    }
+
+    func testBatchTimeoutReplayUsesSameIdempotencyKey() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        let response = Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"match","reason":"exact_match","linked":true,"coverage":{"folders":[{"folderId":1,"state":"complete-current"}]}},{"assetId":"8","decision":"unverified","reason":"catalog_incomplete"}]}"#.utf8)
+        let transport = SequenceReconciliationTransport(responses: [response], failuresBeforeSuccess: 1)
+        let key = UUID(uuidString: "550e8400-e29b-41d4-a716-446655440002")!
+        let items = [ReconciliationBatchItem(assetID: "7", uploadID: "ticket-7", bytes: 3, sha256: String(repeating: "a", count: 64)),
+                     ReconciliationBatchItem(assetID: "8", uploadID: "ticket-8", bytes: 4, sha256: String(repeating: "b", count: 64))]
+        let decisions = try await IOSReconciliationClient(connection: connection, transport: transport).reconcileBatch(
+            sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", items: items, folderIDs: [1], idempotencyKey: key)
+        XCTAssertEqual(decisions["7"], .exactMatch)
+        guard case .unverified? = decisions["8"] else { return XCTFail("unverified item cannot skip") }
+        let captured = await transport.capturedKeys()
+        XCTAssertEqual(captured, [key.uuidString.lowercased(), key.uuidString.lowercased()])
+        let capturedBodies = await transport.capturedBodies()
+        XCTAssertEqual(capturedBodies.count, 2)
+        XCTAssertEqual(capturedBodies.first, capturedBodies.last)
+    }
+
+    func testBatchResumeAfterAmbiguousTimeoutReplaysPersistedMembershipKeyAndBody() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("apc-batch-resume-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        let items = [ReconciliationBatchItem(assetID: "7", uploadID: "ticket-7", bytes: 3, sha256: String(repeating: "a", count: 64)),
+                     ReconciliationBatchItem(assetID: "8", uploadID: "ticket-8", bytes: 4, sha256: String(repeating: "b", count: 64))]
+        let rows = items.map { ["assetId": $0.assetID, "decision": "unverified", "reason": "catalog_incomplete"] }
+        let response = try JSONSerialization.data(withJSONObject: ["protocol": 1, "results": rows])
+        let transport = SequenceReconciliationTransport(responses: [response], failuresBeforeSuccess: 2)
+        let firstJournal = IOSReconciliationBatchJournal(directoryURL: root)
+        let members = items.map { ReconciliationBatchMember(assetID: $0.assetID, uploadID: $0.uploadID) }
+        let signature = IOSReconciliationBatchJournal.signature(sourceID: "source", runID: "run", folderIDs: [1], members: members)
+        _ = try await firstJournal.prepare(signature: signature, members: members)
+        for (index, _) in members.enumerated() {
+            let payload = root.appendingPathComponent("payload-\(index)")
+            try Data("synthetic-\(index)".utf8).write(to: payload)
+            _ = try await firstJournal.stage(signature: signature, index: index, sourceURL: payload)
+        }
+        let firstBatcher = IOSReconciliationBatcher(client: IOSReconciliationClient(connection: connection, transport: transport),
+            sourceID: "source", runID: "run", folderIDs: [1], journal: firstJournal)
+        let firstResult = try await firstBatcher.reconcile(items: items, signature: signature)
+        XCTAssertTrue(firstResult.values.allSatisfy { if case .unverified = $0 { return true }; return false })
+        let savedManifest = await firstJournal.manifest(signature: signature)
+        let firstManifest = try XCTUnwrap(savedManifest)
+        let savedKey = firstManifest.idempotencyKey
+
+        // A new journal actor models relaunch. The exact manifest and request are replayed.
+        let resumedJournal = IOSReconciliationBatchJournal(directoryURL: root)
+        let resumedManifest = try await resumedJournal.prepare(signature: signature, members: members)
+        XCTAssertEqual(resumedManifest.idempotencyKey, savedKey)
+        let resumedBatcher = IOSReconciliationBatcher(client: IOSReconciliationClient(connection: connection, transport: transport),
+            sourceID: "source", runID: "run", folderIDs: [1], journal: resumedJournal)
+        _ = try await resumedBatcher.reconcile(items: items, signature: signature)
+        let keys = await transport.capturedKeys()
+        XCTAssertEqual(keys.count, 3)
+        XCTAssertEqual(Set(keys), Set([savedKey.uuidString.lowercased()]))
+        let bodies = await transport.capturedBodies()
+        XCTAssertEqual(bodies.count, 3)
+        XCTAssertTrue(bodies.dropFirst().allSatisfy { $0 == bodies[0] })
+        try await resumedJournal.complete(signature: signature)
+    }
+
+    func testReconciliationBatchPlanningCoversOneTwoTenAndOverLimitSelections() {
+        XCTAssertEqual(IOSReconciliationBatchPlanning.chunks(of: [1]).map(\.count), [1])
+        XCTAssertEqual(IOSReconciliationBatchPlanning.chunks(of: [1, 2]).map(\.count), [2])
+        XCTAssertEqual(IOSReconciliationBatchPlanning.chunks(of: Array(1...10)).map(\.count), [10])
+        XCTAssertEqual(IOSReconciliationBatchPlanning.chunks(of: Array(1...11)).map(\.count), [10, 1])
+        XCTAssertEqual(IOSReconciliationBatchPlanning.maximumConcurrentUploadCount, 2)
+    }
+
+    func testReconciliationClientAcceptsSizesOneTwoTenAndFailsClosedAboveTen() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        for count in [1, 2, 10] {
+            let items = (0..<count).map { index in
+                ReconciliationBatchItem(assetID: "\(index + 1)", uploadID: "ticket-\(index + 1)", bytes: 3,
+                    sha256: String(repeating: "a", count: 64))
+            }
+            let resultRows = items.map { ["assetId": $0.assetID, "decision": "unverified", "reason": "catalog_incomplete"] }
+            let response = try JSONSerialization.data(withJSONObject: ["protocol": 1, "results": resultRows])
+            let transport = SequenceReconciliationTransport(responses: [response])
+            let result = try await IOSReconciliationClient(connection: connection, transport: transport).reconcileBatch(
+                sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", items: items, folderIDs: [1])
+            XCTAssertEqual(result.count, count)
+            XCTAssertTrue(result.values.allSatisfy { if case .unverified = $0 { return true }; return false })
+            let bodies = await transport.capturedBodies()
+            let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(bodies.first)) as? [String: Any])
+            XCTAssertEqual((body["items"] as? [[String: Any]])?.count, count)
+        }
+        let oversized = (0..<11).map { index in
+            ReconciliationBatchItem(assetID: "\(index + 1)", uploadID: "ticket-\(index + 1)", bytes: 3, sha256: String(repeating: "a", count: 64))
+        }
+        let transport = SequenceReconciliationTransport(responses: [])
+        let rejected = try await IOSReconciliationClient(connection: connection, transport: transport).reconcileBatch(
+            sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", items: oversized, folderIDs: [1])
+        XCTAssertEqual(rejected.count, 11)
+        XCTAssertTrue(rejected.values.allSatisfy { if case .unverified = $0 { return true }; return false })
+        let capturedOversizedBodies = await transport.capturedBodies()
+        XCTAssertTrue(capturedOversizedBodies.isEmpty)
+    }
+
+    func testReconciliationBatchMapsOutOfOrderPartialResultsByAssetID() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        let items = (0..<10).map { index in
+            ReconciliationBatchItem(assetID: "\(index + 1)", uploadID: "ticket-\(index + 1)", bytes: 3, sha256: String(repeating: "a", count: 64))
+        }
+        let results: [[String: Any]] = items.reversed().map { item in
+            if item.assetID == "1" { return ["assetId": item.assetID, "decision": "match", "reason": "exact_match", "linked": true,
+                "coverage": ["folders": [["folderId": 1, "state": "complete-current"]]]] }
+            if item.assetID == "2" { return ["assetId": item.assetID, "decision": "unverified", "reason": "upload_ticket_unavailable"] }
+            return ["assetId": item.assetID, "decision": "no_match", "reason": "no_exact_match",
+                "coverage": ["folders": [["folderId": 1, "state": "complete-current"]]]]
+        }
+        let response = try JSONSerialization.data(withJSONObject: ["protocol": 1, "results": results])
+        let decisions = try await IOSReconciliationClient(connection: connection, transport: SequenceReconciliationTransport(responses: [response]))
+            .reconcileBatch(sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", items: items, folderIDs: [1])
+        XCTAssertEqual(decisions["1"], .exactMatch)
+        guard case .unverifiedRequiresFreshInventory(let message)? = decisions["2"] else {
+            return XCTFail("the item-level ticket failure must be unverified and mapped to its asset")
+        }
+        XCTAssertTrue(message.contains("Uploadticket"))
+        XCTAssertFalse(decisions["2"]?.allowsRetryWithCurrentBatch ?? true)
+        XCTAssertEqual(decisions["3"], .upload)
+    }
+
+    func testBatchJournalBoundsStagingAndReusesMembershipKeyAfterResume() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("apc-batch-journal-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let journal = IOSReconciliationBatchJournal(directoryURL: root)
+        let members = (0..<10).map { ReconciliationBatchMember(assetID: "\($0 + 1)", uploadID: "ticket-\($0 + 1)") }
+        let signature = IOSReconciliationBatchJournal.signature(sourceID: "source", runID: "run", folderIDs: [3, 1], members: members)
+        let original = try await journal.prepare(signature: signature, members: members)
+        var items: [ReconciliationBatchItem] = []
+        for (index, member) in members.enumerated() {
+            let source = root.appendingPathComponent("source-\(index)")
+            try Data("synthetic-\(index)".utf8).write(to: source)
+            _ = try await journal.stage(signature: signature, index: index, sourceURL: source)
+            items.append(ReconciliationBatchItem(assetID: member.assetID, uploadID: member.uploadID, bytes: 1, sha256: String(repeating: "b", count: 64)))
+        }
+        let stagedBeforeResume = await journal.stagedFileCount(signature: signature)
+        XCTAssertEqual(stagedBeforeResume, 10)
+        let firstKey = try await journal.persistRequest(signature: signature, items: items)
+        XCTAssertEqual(firstKey, original.idempotencyKey, "the UUID allocated when the logical batch was prepared is the key for its first request")
+        let responseRows = items.map { ["assetId": $0.assetID, "decision": "unverified", "reason": "catalog_incomplete"] }
+        let transport = SequenceReconciliationTransport(responses: [try JSONSerialization.data(withJSONObject: ["protocol": 1, "results": responseRows])])
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        let batcher = IOSReconciliationBatcher(client: IOSReconciliationClient(connection: connection, transport: transport),
+            sourceID: "source", runID: "run", folderIDs: [1, 3], journal: journal)
+        let decisions = try await batcher.reconcile(items: items, signature: signature)
+        XCTAssertEqual(decisions.count, 10)
+        let sentKeys = await transport.capturedKeys()
+        XCTAssertEqual(sentKeys, [firstKey.uuidString.lowercased()])
+
+        let resumedJournal = IOSReconciliationBatchJournal(directoryURL: root)
+        let resumed = try await resumedJournal.prepare(signature: signature, members: members)
+        XCTAssertEqual(resumed.idempotencyKey, firstKey)
+        let replayKey = try await resumedJournal.persistRequest(signature: signature, items: items)
+        XCTAssertEqual(replayKey, firstKey)
+        let pendingManifest = await resumedJournal.manifest(signature: signature)
+        XCTAssertNotNil(pendingManifest, "leaving a pending manifest simulates cancellation and preserves it for resume")
+        do {
+            _ = try await resumedJournal.prepare(signature: "oversized", members: members + [ReconciliationBatchMember(assetID: "11", uploadID: "ticket-11")])
+            XCTFail("batch plan above ten must be rejected")
+        } catch { XCTAssertEqual(error as? ReconciliationClientError, .invalidResponse) }
+        try await resumedJournal.complete(signature: signature)
+        let stagedAfterCleanup = await resumedJournal.stagedFileCount(signature: signature)
+        XCTAssertEqual(stagedAfterCleanup, 0)
+    }
+
+    func testStagingLimitAppliesAcrossMultipleInterruptedRunsAndNeverDeletesRecoverableFiles() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("apc-global-stage-cap-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let journal = IOSReconciliationBatchJournal(directoryURL: root)
+
+        func stageRun(_ runID: String, assetIDs: Range<Int>) async throws -> String {
+            let members = assetIDs.map { ReconciliationBatchMember(assetID: "\($0)", uploadID: "ticket-\($0)") }
+            let signature = IOSReconciliationBatchJournal.signature(sourceID: "source", runID: runID, folderIDs: [1], members: members)
+            _ = try await journal.prepare(signature: signature, members: members)
+            for (index, _) in members.enumerated() {
+                let payload = root.appendingPathComponent("\(runID)-\(index).source")
+                try Data("synthetic".utf8).write(to: payload)
+                _ = try await journal.stage(signature: signature, index: index, sourceURL: payload)
+            }
+            return signature
+        }
+
+        let firstSignature = try await stageRun("interrupted-1", assetIDs: 1..<7)
+        let secondSignature = try await stageRun("interrupted-2", assetIDs: 7..<11)
+        let globalBeforeRelease = await journal.stagedFileCount()
+        let firstRunCount = await journal.stagedFileCount(signature: firstSignature)
+        let secondRunCount = await journal.stagedFileCount(signature: secondSignature)
+        XCTAssertEqual(globalBeforeRelease, 10)
+        XCTAssertEqual(firstRunCount, 6)
+        XCTAssertEqual(secondRunCount, 4)
+
+        let thirdMember = ReconciliationBatchMember(assetID: "11", uploadID: "ticket-11")
+        let thirdSignature = IOSReconciliationBatchJournal.signature(sourceID: "source", runID: "next", folderIDs: [1], members: [thirdMember])
+        _ = try await journal.prepare(signature: thirdSignature, members: [thirdMember])
+        let blockedPayload = root.appendingPathComponent("blocked.source")
+        try Data("synthetic".utf8).write(to: blockedPayload)
+        do {
+            _ = try await journal.stage(signature: thirdSignature, index: 0, sourceURL: blockedPayload)
+            XCTFail("global staging cap must include resumable files from earlier runs")
+        } catch { XCTAssertEqual(error as? ReconciliationClientError, .stagingCapacityReached) }
+        XCTAssertTrue(FileManager.default.fileExists(atPath: blockedPayload.path), "capacity failure must leave the source export intact")
+        let firstPending = await journal.manifest(signature: firstSignature)
+        let secondPending = await journal.manifest(signature: secondSignature)
+        XCTAssertNotNil(firstPending)
+        XCTAssertNotNil(secondPending)
+
+        try await journal.complete(signature: firstSignature)
+        _ = try await journal.stage(signature: thirdSignature, index: 0, sourceURL: blockedPayload)
+        let globalAfterRelease = await journal.stagedFileCount()
+        let secondStillPending = await journal.manifest(signature: secondSignature)
+        XCTAssertEqual(globalAfterRelease, 5)
+        XCTAssertNotNil(secondStillPending, "the other recoverable run must remain untouched")
+    }
+
+    func testNewTicketsCannotReplaceAnUnconfirmedBatchForTheSameAssets() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("apc-ticket-conflict-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let journal = IOSReconciliationBatchJournal(directoryURL: root)
+        let oldMembers = [ReconciliationBatchMember(assetID: "7", uploadID: "old-ticket-7"),
+                          ReconciliationBatchMember(assetID: "8", uploadID: "old-ticket-8")]
+        let oldSignature = IOSReconciliationBatchJournal.signature(sourceID: "source", runID: "old-run", folderIDs: [1], members: oldMembers)
+        let oldManifest = try await journal.prepare(signature: oldSignature, members: oldMembers)
+        for index in oldMembers.indices {
+            let payload = root.appendingPathComponent("old-\(index).source")
+            try Data("synthetic".utf8).write(to: payload)
+            _ = try await journal.stage(signature: oldSignature, index: index, sourceURL: payload)
+        }
+        let oldItems = oldMembers.map { ReconciliationBatchItem(assetID: $0.assetID, uploadID: $0.uploadID, bytes: 9, sha256: String(repeating: "d", count: 64)) }
+        let oldKey = try await journal.persistRequest(signature: oldSignature, items: oldItems)
+        XCTAssertEqual(oldKey, oldManifest.idempotencyKey, "persisting the first request must not replace the batch UUID")
+
+        let changedFingerprint = oldItems.map { item in
+            ReconciliationBatchItem(assetID: item.assetID, uploadID: item.uploadID, bytes: item.bytes,
+                sha256: String(repeating: "e", count: 64))
+        }
+        do {
+            _ = try await journal.persistRequest(signature: oldSignature, items: changedFingerprint)
+            XCTFail("a persisted request must not be changed under its existing idempotency key")
+        } catch { XCTAssertEqual(error as? ReconciliationClientError, .pendingBatchConflict) }
+        let unchangedManifest = await journal.manifest(signature: oldSignature)
+        XCTAssertEqual(unchangedManifest?.idempotencyKey, oldKey)
+        XCTAssertEqual(unchangedManifest?.items, oldItems)
+
+        let newMembers = [ReconciliationBatchMember(assetID: "7", uploadID: "new-ticket-7"),
+                          ReconciliationBatchMember(assetID: "8", uploadID: "new-ticket-8")]
+        let newSignature = IOSReconciliationBatchJournal.signature(sourceID: "source", runID: "new-run", folderIDs: [1], members: newMembers)
+        do {
+            _ = try await journal.prepare(signature: newSignature, members: newMembers)
+            XCTFail("a new ticket must not silently replace a still-recoverable request")
+        } catch { XCTAssertEqual(error as? ReconciliationClientError, .pendingBatchConflict) }
+        let preservedManifest = await journal.manifest(signature: oldSignature)
+        let preservedStageCount = await journal.stagedFileCount()
+        XCTAssertEqual(preservedManifest?.idempotencyKey, oldKey)
+        XCTAssertEqual(preservedStageCount, 2)
+
+        do {
+            _ = try await journal.prepare(signature: "invalid", members: [ReconciliationBatchMember(assetID: "7", uploadID: "")])
+            XCTFail("missing ticket must fail closed")
+        } catch { XCTAssertEqual(error as? ReconciliationClientError, .invalidResponse) }
+    }
+
+    func testExpiredOrInvalidTicketIsUnverifiedAndRequiresFreshInventoryWithoutAutomaticRetry() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        let expired = Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"unverified","reason":"upload_ticket_unavailable"}]}"#.utf8)
+        let transport = SequenceReconciliationTransport(responses: [expired])
+        let item = ReconciliationBatchItem(assetID: "7", uploadID: "expired-ticket", bytes: 3, sha256: String(repeating: "a", count: 64))
+        let result = try await IOSReconciliationClient(connection: connection, transport: transport).reconcileBatch(
+            sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", items: [item], folderIDs: [1])
+        guard case .unverifiedRequiresFreshInventory(let message)? = result["7"] else {
+            return XCTFail("expired ticket must require fresh inventory and never skip")
+        }
+        XCTAssertFalse(result["7"]?.allowsRetryWithCurrentBatch ?? true)
+        XCTAssertNotNil(result["7"]?.unverifiedMessage, "an expired ticket cannot become an exact-match skip")
+        XCTAssertTrue(message.contains("abgelaufen") && message.contains("neu starten") && message.contains("normalen Uploadpfad"),
+            "the user must be told that normal upload can fail and that a new import issues new tickets")
+
+        let invalidTransport = SequenceReconciliationTransport(responses: [])
+        let invalidItem = ReconciliationBatchItem(assetID: "7", uploadID: "", bytes: 3, sha256: String(repeating: "a", count: 64))
+        let invalid = try await IOSReconciliationClient(connection: connection, transport: invalidTransport).reconcileBatch(
+            sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", items: [invalidItem], folderIDs: [1])
+        guard case .unverified? = invalid["7"] else { return XCTFail("invalid ticket must remain unverified") }
+        let invalidBodies = await invalidTransport.capturedBodies()
+        XCTAssertTrue(invalidBodies.isEmpty, "invalid tickets must not be sent")
+    }
+
+    func testCancelledPendingBatchKeepsStagingForResumeAndSendsNoRequest() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("apc-batch-cancel-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let journal = IOSReconciliationBatchJournal(directoryURL: root)
+        let member = ReconciliationBatchMember(assetID: "7", uploadID: "ticket-7")
+        let signature = IOSReconciliationBatchJournal.signature(sourceID: "source", runID: "run", folderIDs: [1], members: [member])
+        _ = try await journal.prepare(signature: signature, members: [member])
+        let sourceFile = root.appendingPathComponent("synthetic-payload")
+        try Data("synthetic".utf8).write(to: sourceFile)
+        _ = try await journal.stage(signature: signature, index: 0, sourceURL: sourceFile)
+
+        let transport = SequenceReconciliationTransport(responses: [])
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        let batcher = IOSReconciliationBatcher(client: IOSReconciliationClient(connection: connection, transport: transport),
+            sourceID: "source", runID: "run", folderIDs: [1], journal: journal)
+        let item = ReconciliationBatchItem(assetID: "7", uploadID: "ticket-7", bytes: 9, sha256: String(repeating: "c", count: 64))
+        let task = Task {
+            try Task.checkCancellation()
+            return try await batcher.reconcile(items: [item], signature: signature)
+        }
+        task.cancel()
+        do { _ = try await task.value; XCTFail("cancelled batch must not continue") }
+        catch is CancellationError { }
+        let pending = await journal.manifest(signature: signature)
+        let stagedCount = await journal.stagedFileCount(signature: signature)
+        let requests = await transport.capturedBodies()
+        XCTAssertNotNil(pending)
+        XCTAssertEqual(stagedCount, 1)
+        XCTAssertTrue(requests.isEmpty)
+
+        let resumedJournal = IOSReconciliationBatchJournal(directoryURL: root)
+        let resumed = try await resumedJournal.prepare(signature: signature, members: [member])
+        XCTAssertEqual(resumed.idempotencyKey, pending?.idempotencyKey, "technical interruption preserves the exact batch key")
+        let resumedStageCount = await resumedJournal.stagedFileCount(signature: signature)
+        XCTAssertEqual(resumedStageCount, 1)
+    }
+
+    func testConfirmedUserAbortDuringActiveRequestTerminalizesAfterWorkersStopAndReleasesGlobalCapacity() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("apc-user-abort-active-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let journal = IOSReconciliationBatchJournal(directoryURL: root)
+        let member = ReconciliationBatchMember(assetID: "7", uploadID: "ticket-7")
+        let signature = IOSReconciliationBatchJournal.signature(sourceID: "source", runID: "run", folderIDs: [1], members: [member])
+        _ = try await journal.prepare(signature: signature, members: [member])
+        let payload = root.appendingPathComponent("active.payload-source")
+        try Data("synthetic".utf8).write(to: payload)
+        _ = try await journal.stage(signature: signature, index: 0, sourceURL: payload)
+
+        let requestStarted = TestAsyncLatch()
+        let workerObservedTerminalState = TestAbortStateProbe()
+        do {
+            _ = try await IOSAssetJobScheduler.runCollectingFailures(count: 2, maxConcurrent: 2) { index in
+                if index == 0 {
+                    await requestStarted.signal()
+                    do {
+                        try await withTaskCancellationHandler {
+                            try await Task.sleep(for: .seconds(30))
+                        } onCancel: { }
+                    } catch is CancellationError {
+                        let state = await journal.manifest(signature: signature)?.terminalState
+                        await workerObservedTerminalState.record(state)
+                        throw CancellationError()
+                    } catch { throw error }
+                    return index
+                }
+                await requestStarted.wait()
+                try await journal.markUserAbort(signature: signature)
+                throw IOSUserConfirmedImportAbort()
+            }
+            XCTFail("an explicit user abort must terminate the running worker group")
+        } catch is IOSUserConfirmedImportAbort { }
+
+        let observedState = await workerObservedTerminalState.value
+        XCTAssertEqual(observedState, "aborted", "the worker must observe durable abort intent before stopping")
+        let filesBeforeTerminalization = await journal.stagedFileCount()
+        XCTAssertEqual(filesBeforeTerminalization, 1)
+        try await journal.releaseUserAbortedStaging(signature: signature)
+        let abortedManifest = await journal.manifest(signature: signature)
+        let filesAfterAbort = await journal.stagedFileCount()
+        XCTAssertEqual(abortedManifest?.terminalState, "aborted")
+        XCTAssertEqual(filesAfterAbort, 0)
+
+        let nextMember = ReconciliationBatchMember(assetID: "8", uploadID: "ticket-8")
+        let nextSignature = IOSReconciliationBatchJournal.signature(sourceID: "source", runID: "next-run", folderIDs: [1], members: [nextMember])
+        _ = try await journal.prepare(signature: nextSignature, members: [nextMember])
+        let nextPayload = root.appendingPathComponent("next.payload-source")
+        try Data("synthetic-next".utf8).write(to: nextPayload)
+        _ = try await journal.stage(signature: nextSignature, index: 0, sourceURL: nextPayload)
+        let filesAfterReuse = await journal.stagedFileCount()
+        XCTAssertEqual(filesAfterReuse, 1, "confirmed abort must make the global slot reusable")
+    }
+
     func testConnectionStateMapsConfigurationErrors() {
         XCTAssertEqual(IOSConnectionState.notTested.title, "Konfiguriert – noch nicht geprüft")
         XCTAssertEqual(IOSConnectionState(validation: .authenticationFailed), .authenticationFailed)
@@ -1463,6 +1927,28 @@ private actor CancellationProbe {
     func record() { count += 1 }
 }
 
+private actor TestAsyncLatch {
+    private var signaled = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func signal() {
+        signaled = true
+        let pending = waiters
+        waiters.removeAll()
+        pending.forEach { $0.resume() }
+    }
+
+    func wait() async {
+        if signaled { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+}
+
+private actor TestAbortStateProbe {
+    private(set) var value: String?
+    func record(_ state: String?) { value = state }
+}
+
 private actor TestFolderCallCounter {
     private(set) var value = 0
     func increment() { value += 1 }
@@ -1514,4 +2000,27 @@ private actor RecordingAlbumTransport: DAVTransport {
         requests.append(Request(path: request.url?.path ?? "", body: String(data: request.httpBody ?? Data(), encoding: .utf8) ?? "", file: file != nil))
         return DAVResponse(status: 200, data: Data(#"{"albums":[],"count":0}"#.utf8))
     }
+}
+
+private actor SequenceReconciliationTransport: DAVTransport {
+    private var responses: [Data]
+    private var failuresRemaining: Int
+    private var keys: [String] = []
+    private var bodies: [Data] = []
+    init(responses: [Data], failuresBeforeSuccess: Int = 0) {
+        self.responses = responses
+        failuresRemaining = failuresBeforeSuccess
+    }
+    func send(_ request: URLRequest, file: URL?) async throws -> DAVResponse {
+        keys.append(request.value(forHTTPHeaderField: "Idempotency-Key") ?? "")
+        bodies.append(request.httpBody ?? Data())
+        if failuresRemaining > 0 {
+            failuresRemaining -= 1
+            throw URLError(.timedOut)
+        }
+        let data = responses.isEmpty ? Data("{}".utf8) : responses.removeFirst()
+        return DAVResponse(status: 200, data: data, headers: ["Content-Type": "application/json"])
+    }
+    func capturedKeys() -> [String] { keys }
+    func capturedBodies() -> [Data] { bodies }
 }
