@@ -20,8 +20,6 @@
 		A10000000000000000000032 /* InventoryCheck.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000037 /* InventoryCheck.swift */; };
 		A10000000000000000000041 /* IOSCoreFlowTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000040 /* IOSCoreFlowTests.swift */; };
 		A10000000000000000000042 /* InventoryCore in Frameworks */ = {isa = PBXBuildFile; productRef = A1000000000000000000004F /* InventoryCore */; };
-		A10000000000000000000060 /* ReconciliationClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000061 /* ReconciliationClient.swift */; };
-		A10000000000000000000062 /* PhotoKitPayloadVerificationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000063 /* PhotoKitPayloadVerificationTests.swift */; };
 		A10000000000000000000050 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000051 /* Assets.xcassets */; };
 		A10000000000000000000054 /* de.lproj in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000055 /* de.lproj */; };
 		A10000000000000000000056 /* en.lproj in Resources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000057 /* en.lproj */; };
@@ -29,6 +27,8 @@
 		A1000000000000000000005A /* es.lproj in Resources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000005B /* es.lproj */; };
 		A1000000000000000000005C /* pt.lproj in Resources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000005D /* pt.lproj */; };
 		A1000000000000000000005E /* fr.lproj in Resources */ = {isa = PBXBuildFile; fileRef = A1000000000000000000005F /* fr.lproj */; };
+		A10000000000000000000060 /* ReconciliationClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000061 /* ReconciliationClient.swift */; };
+		A10000000000000000000062 /* PhotoKitPayloadVerificationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A10000000000000000000063 /* PhotoKitPayloadVerificationTests.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -56,8 +56,6 @@
 		A10000000000000000000036 /* IOSConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSConnection.swift; sourceTree = "<group>"; };
 		A10000000000000000000037 /* InventoryCheck.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InventoryCheck.swift; sourceTree = "<group>"; };
 		A10000000000000000000040 /* IOSCoreFlowTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSCoreFlowTests.swift; sourceTree = "<group>"; };
-		A10000000000000000000061 /* ReconciliationClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReconciliationClient.swift; sourceTree = "<group>"; };
-		A10000000000000000000063 /* PhotoKitPayloadVerificationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoKitPayloadVerificationTests.swift; sourceTree = "<group>"; };
 		A10000000000000000000043 /* ApplePhotosConnectorTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ApplePhotosConnectorTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		A10000000000000000000051 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A10000000000000000000055 /* de.lproj */ = {isa = PBXFileReference; lastKnownFileType = folder; path = de.lproj; sourceTree = "<group>"; };
@@ -66,6 +64,8 @@
 		A1000000000000000000005B /* es.lproj */ = {isa = PBXFileReference; lastKnownFileType = folder; path = es.lproj; sourceTree = "<group>"; };
 		A1000000000000000000005D /* pt.lproj */ = {isa = PBXFileReference; lastKnownFileType = folder; path = pt.lproj; sourceTree = "<group>"; };
 		A1000000000000000000005F /* fr.lproj */ = {isa = PBXFileReference; lastKnownFileType = folder; path = fr.lproj; sourceTree = "<group>"; };
+		A10000000000000000000061 /* ReconciliationClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ReconciliationClient.swift; sourceTree = "<group>"; };
+		A10000000000000000000063 /* PhotoKitPayloadVerificationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PhotoKitPayloadVerificationTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */

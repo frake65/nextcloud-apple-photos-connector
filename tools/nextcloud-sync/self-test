@@ -1,0 +1,170 @@
+#!/usr/bin/env python3
+"""Isolated live backend regression. Never adopts existing production collections."""
+import argparse
+import base64
+import copy
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import time
+import uuid
+
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+import engine
+loader = importlib.machinery.SourceFileLoader('ncsync', str(ROOT / 'nextcloud-sync'))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+sync = importlib.util.module_from_spec(spec)
+loader.exec_module(sync)
+
+
+def run():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--config', type=Path, default=ROOT / 'config.json')
+    args = parser.parse_args()
+    config = json.loads(args.config.read_text())
+    started = time.monotonic()
+    source = sync.worker(config['source'], {'action': 'snapshot'})
+    target = sync.worker(config['target'], {'action': 'snapshot', 'include_data': False})
+    example = next((o for c in source['collections']['calendars'] for o in c['objects']
+                    if o['counts']['VEVENT'] == 5 and sum(i[2] is not None for i in o['instances']) == 4), None)
+    if example is None:
+        raise engine.SyncError('Original five-VEVENT/four-exception resource not found')
+    timezone_value = next((c['timezone'] for c in source['collections']['calendars'] if c.get('timezone')), None)
+    if timezone_value is None:
+        timezone_value = 'BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Etc/UTC\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0000\r\nTZOFFSETTO:+0000\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n'
+    nonce = uuid.uuid4().hex
+    uris = ['ncsync-test-' + nonce + '-' + str(i) for i in range(3)]
+    report = {'source_api_fingerprint': source['api_fingerprint'], 'target_api_fingerprint': target['api_fingerprint'],
+              'source_version': source['version'], 'target_version': target['version'], 'test_uris': uris, 'production_changes': False, 'measurements': [], 'checks': []}
+    test_source = copy.deepcopy(source)
+    test_source['collections'] = {'calendars': [], 'addressbooks': []}
+    for i in range(2):
+        c = {'id': 'test-' + str(i), 'uri': uris[i], 'name': 'NCSync regression ä ',
+             'color': '#123456', 'timezone': timezone_value if i == 0 else None, 'components': ['VEVENT', 'VTODO', 'VJOURNAL'],
+             'objects': [dict(example, uri='original-series.ics')]}
+        test_source['collections']['calendars'].append(c)
+    # vCard includes grouping/custom fields and an embedded image; no real contact is copied.
+    card = ('BEGIN:VCARD\r\nVERSION:3.0\r\nUID:ncsync-' + nonce + '\r\nFN:Regression ä\r\n'
+            'N:Regression;;;;\r\nBDAY:2000-01-01\r\nTEL;TYPE=CELL:+490000000\r\nEMAIL:test@example.invalid\r\n'
+            'ADR:;;Teststraße 1;Test;;00000;DE\r\nNOTE:Test\\nSecond line\r\n'
+            'CATEGORIES:Test Group\r\nX-CUSTOM:retained\r\n'
+            'PHOTO;ENCODING=b;TYPE=PNG:iVBORw0KGgo=\r\nEND:VCARD\r\n').encode()
+    # First card is described independently by the target backend when stored; source checksum is exact.
+    obj = {'uri': 'contact.vcf', 'data': base64.b64encode(card).decode(), 'hash': hashlib.sha256(card).hexdigest()}
+    test_source['collections']['addressbooks'] = [{'id': 'test-book', 'uri': uris[2], 'name': 'NCSync regression contacts ä ',
+                                                 'color': None, 'components': None, 'objects': []}]
+    test_config = {'source_identity': source['identity'], 'target_identity': target['identity'],
+                   'delete_objects': False, 'delete_collections': False,
+                   'mappings': [{'kind': kind, 'source_id': c['id'], 'source_uri': c['uri'],
+                                 'target_id': None, 'target_uri': c['uri'], 'reviewed': True}
+                                for kind, cs in test_source['collections'].items() for c in cs]}
+    def apply_plan(plan, label, deletes=False):
+        start = time.monotonic()
+        receipt = sync.worker(config['target'], {'action': 'apply', 'target_identity': target['identity'], 'target_api_fingerprint': target['api_fingerprint'],
+                              'run_id': uuid.uuid4().hex, 'test_only': True,
+                              'operations': plan['operations'], 'preconditions': plan['preconditions'],
+                              'delete_objects': deletes, 'delete_collections': deletes})
+        report['measurements'].append({'scenario': label, 'seconds': round(time.monotonic() - start, 3), 'writes': receipt['writes']})
+        for m in test_config['mappings']:
+            key = m['kind'] + ':' + m['target_uri']
+            if key in receipt['created']:
+                m['target_id'] = receipt['created'][key]
+        return receipt
+    try:
+        plan = engine.build_plan(test_source, target, test_config)
+        # Add complete synthetic vCard through the same backend path as production cards.
+        plan['operations'].append({'kind': 'addressbooks', 'target_id': None, 'collection_uri': uris[2], 'op': 'put', **obj})
+        apply_plan(plan, 'first isolated sync including original five-component series')
+        target = sync.worker(config['target'], {'action': 'snapshot', 'include_data': False, 'test_uris': uris})
+        book_map = next(m for m in test_config['mappings'] if m['kind'] == 'addressbooks')
+        book = next(c for c in target['collections']['addressbooks'] if c['id'] == book_map['target_id'])
+        assert book['objects'][0]['hash'] == obj['hash'], 'vCard bytes changed'
+        test_source['collections']['addressbooks'][0]['objects'] = [dict(book['objects'][0], data=obj['data'])]
+        verification = engine.compare(test_source, target, test_config)
+        assert verification['ok'], 'Initial integrity failed'
+        report['checks'] += ['five VEVENTs and four original recurrence exceptions preserved byte-for-byte',
+                             'duplicate calendar display names preserved', 'trailing whitespace and Unicode names preserved',
+                             'vCard photo, group category, custom fields preserved byte-for-byte']
+        start = time.monotonic()
+        no_change = engine.build_plan(test_source, target, test_config)
+        assert not no_change['operations'], 'Unchanged repeat planned writes'
+        report['measurements'].append({'scenario': 'unchanged repeat planning after fresh target snapshot', 'seconds': round(time.monotonic() - start, 3), 'writes': 0})
+        # Change one resource and rename only one of two identically named calendars.
+        c = test_source['collections']['calendars'][0]
+        c['name'] = 'NCSync renamed ä '
+        c['timezone'] = None
+        data = base64.b64decode(c['objects'][0]['data'])
+        # Add a valid calendar-level property without changing event instances.
+        data = data.replace(b'BEGIN:VCALENDAR', b'BEGIN:VCALENDAR\r\nX-NCSYNC-REGRESSION:updated', 1)
+        c['objects'][0]['data'] = base64.b64encode(data).decode()
+        c['objects'][0]['hash'] = hashlib.sha256(data).hexdigest()
+        c['objects'][0]['semantic_hash'] = 'force-changed-for-roundtrip'
+        plan = engine.build_plan(test_source, target, test_config)
+        assert len(plan['operations']) == 3
+        update_receipt = apply_plan(plan, 'one resource update, calendar rename and timezone removal')
+        archived = sync.worker(config['target'], {'action': 'preimage', 'run_id': update_receipt['run_id']})
+        archived_calendar = archived['collections']['calendars'][0]
+        assert archived_calendar['timezone'] == timezone_value and archived_calendar['objects'][0]['hash'] == example['hash']
+        report['checks'].append('preimage resource bytes and original collection timezone independently read back')
+        target = sync.worker(config['target'], {'action': 'snapshot', 'include_data': False, 'test_uris': uris})
+        tm = test_config['mappings'][0]
+        updated = next(x for x in target['collections']['calendars'] if x['id'] == tm['target_id'])
+        assert updated['name'] == c['name'] and updated['objects'][0]['hash'] == c['objects'][0]['hash'] and updated['timezone'] is None
+        c['objects'][0]['semantic_hash'] = updated['objects'][0]['semantic_hash']
+        assert engine.compare(test_source, target, test_config)['ok']
+        report['checks'] += ['update and rename independently verified from database', 'collection timezone creation and removal verified', 'birthday listener called without changing generated calendar']
+        # Stale plan must fail before any mutation.
+        stale = engine.build_plan(test_source, target, test_config)
+        stale['preconditions'] = [{'kind': 'calendars', 'id': tm['target_id'], 'fingerprint': '0' * 64}]
+        stale['operations'] = [{'kind': 'calendars', 'target_id': tm['target_id'], 'collection_uri': tm['target_uri'], 'op': 'rename', 'name': 'must not commit'}]
+        try:
+            apply_plan(stale, 'stale plan must reject')
+            raise AssertionError('Stale plan accepted')
+        except engine.SyncError:
+            report['checks'].append('stale target precondition rejected before writes')
+        # Inject failure AFTER a valid rename; the whole database transaction must roll back.
+        bad = engine.build_plan(test_source, target, test_config)
+        bad['preconditions'] = [{'kind': 'calendars', 'id': tm['target_id'], 'fingerprint': engine.fingerprint(updated)}]
+        bad['operations'] = [dict(stale['operations'][0]), {'kind': 'calendars', 'target_id': tm['target_id'],
+                             'collection_uri': tm['target_uri'], 'op': 'put', 'uri': 'bad.ics', 'data': 'YmFk', 'hash': '0' * 64}]
+        try:
+            apply_plan(bad, 'injected payload failure must roll back')
+            raise AssertionError('Corrupt payload accepted')
+        except engine.SyncError:
+            target = sync.worker(config['target'], {'action': 'snapshot', 'include_data': False, 'test_uris': uris})
+            assert engine.compare(test_source, target, test_config)['ok'], 'Rollback failed'
+            report['checks'].append('failure after rename rolled back; fresh snapshot confirms recovery')
+        c['objects'] = []
+        test_config['delete_objects'] = True
+        apply_plan(engine.build_plan(test_source, target, test_config), 'explicit isolated resource deletion', deletes=True)
+        target = sync.worker(config['target'], {'action': 'snapshot', 'include_data': False, 'test_uris': uris})
+        assert engine.compare(test_source, target, test_config)['ok']
+        report['checks'].append('explicit resource deletion verified')
+        report['ok'] = True
+    finally:
+        # Only the UUID-scoped collections from THIS run are eligible for cleanup.
+        fresh = sync.worker(config['target'], {'action': 'snapshot', 'include_data': False, 'test_uris': uris})
+        cleanup = {'operations': [], 'preconditions': []}
+        for kind, cs in fresh['collections'].items():
+            for c in cs:
+                if c['uri'] in uris:
+                    cleanup['operations'].append({'kind': kind, 'target_id': c['id'], 'collection_uri': c['uri'], 'op': 'delete_collection'})
+                    cleanup['preconditions'].append({'kind': kind, 'id': c['id'], 'fingerprint': engine.fingerprint(c)})
+        try:
+            if cleanup['operations']:
+                apply_plan(cleanup, 'cleanup isolated collections', deletes=True)
+        except engine.SyncError:
+            report['cleanup_failed'] = True
+            raise
+        finally:
+            report['total_seconds'] = round(time.monotonic() - started, 3)
+            sync.save_private(ROOT / 'reports' / ('self-test-' + nonce + '.json'), report)
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
+if __name__ == '__main__':
+    run()

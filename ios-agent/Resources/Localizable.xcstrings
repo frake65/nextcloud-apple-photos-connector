@@ -144,6 +144,74 @@
         }
       }
     },
+    "Abgleich" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Matching"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Comparación"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Comparaison"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vergelijking"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Reconciliação"
+          }
+        }
+      }
+    },
+    "Abgleichsdaten werden gelöscht …" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deleting matching data…"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eliminando datos de comparación…"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Suppression des données de comparaison…"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vergelijkingsgegevens verwijderen…"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A eliminar dados de comparação…"
+          }
+        }
+      }
+    },
     "Absteigend" : {
       "localizations" : {
         "en" : {
@@ -280,6 +348,40 @@
         }
       }
     },
+    "Alle Abgleichsdaten löschen" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete all matching data"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eliminar datos de comparación"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supprimer les données de comparaison"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alle vergelijkingsgegevens verwijderen"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eliminar dados de comparação"
+          }
+        }
+      }
+    },
     "Alle abwählen" : {
       "localizations" : {
         "en" : {
@@ -344,6 +446,40 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Selecionar tudo"
+          }
+        }
+      }
+    },
+    "Alle hochladen" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Upload all"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Subir todo"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Tout téléverser"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alles uploaden"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Carregar tudo"
           }
         }
       }
@@ -722,6 +858,40 @@
         }
       }
     },
+    "Dabei werden keine Nextcloud-Dateien und keine normalen Upload-Zuordnungen gelöscht." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No Nextcloud files or regular upload mappings are deleted."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No se eliminan archivos ni asociaciones normales de Nextcloud."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aucun fichier Nextcloud ni association habituelle n’est supprimé."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Er worden geen Nextcloud-bestanden of normale uploadkoppelingen verwijderd."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Não são eliminados ficheiros nem associações normais do Nextcloud."
+          }
+        }
+      }
+    },
     "Darstellung" : {
       "localizations" : {
         "en" : {
@@ -786,6 +956,41 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "A palavra-passe da aplicação é guardada no Porta-chaves do iOS. O endereço do servidor, o nome de utilizador e a Source-ID são guardados nas definições da aplicação."
+          }
+        }
+      }
+    },
+    "Das gespeicherte Uploadticket ist abgelaufen oder ungültig. Ein Überspringen ist ausgeschlossen; der normale Uploadpfad kann ebenfalls scheitern. Brich den Import ab und starte ihn neu, damit neue Tickets ausgestellt werden." : {
+      "extractionState" : "stale",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The saved upload ticket has expired or is invalid. Skipping is disabled; the normal upload may also fail. Cancel the import and start again to receive new tickets."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El ticket de carga guardado ha caducado o no es válido. No se omitirá ningún archivo y la carga normal también puede fallar. Cancela la importación y vuelve a empezar para obtener tickets nuevos."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Le ticket d’envoi enregistré a expiré ou est invalide. Aucun fichier ne sera ignoré et l’envoi normal peut aussi échouer. Annulez l’importation et recommencez pour obtenir de nouveaux tickets."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Het opgeslagen uploadticket is verlopen of ongeldig. Overslaan is uitgeschakeld; de normale upload kan ook mislukken. Annuleer de import en start opnieuw om nieuwe tickets te krijgen."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "O ticket de carregamento guardado expirou ou é inválido. Não será ignorado e o carregamento normal também pode falhar. Cancela a importação e inicia novamente para obter novos tickets."
           }
         }
       }
@@ -957,6 +1162,108 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "A determinar o tamanho dos ficheiros…"
+          }
+        }
+      }
+    },
+    "Daten dieses Ordners löschen" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Delete this folder’s matching data"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eliminar datos de esta carpeta"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supprimer les données de ce dossier"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vergelijkingsgegevens van deze map verwijderen"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eliminar dados desta pasta"
+          }
+        }
+      }
+    },
+    "Datenschutzhinweis zum Dateiabgleich" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "File matching privacy notice"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aviso de privacidad de comparación"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Notice de confidentialité de comparaison"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Privacyverklaring bestandsvergelijking"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aviso de privacidade da comparação"
+          }
+        }
+      }
+    },
+    "Der Hintergrundscan kann einige Zeit dauern. Unvollständige Ergebnisse führen niemals automatisch zum Überspringen." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "The background scan can take time. Incomplete results never skip files automatically."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "El análisis puede tardar. Los resultados incompletos nunca omiten archivos automáticamente."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’analyse peut prendre du temps. Les résultats incomplets n’ignorent jamais de fichiers automatiquement."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "De achtergrondscan kan even duren. Onvolledige resultaten slaan nooit bestanden over."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A análise pode demorar. Resultados incompletos nunca ignoram ficheiros automaticamente."
           }
         }
       }
@@ -1201,6 +1508,40 @@
         }
       }
     },
+    "Diesen Ordner hinzufügen: %@" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add this folder: %@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Añadir esta carpeta: %@"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ajouter ce dossier : %@"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Deze map toevoegen: %@"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Adicionar esta pasta: %@"
+          }
+        }
+      }
+    },
     "Eingeschränkter Zugriff" : {
       "localizations" : {
         "en" : {
@@ -1337,6 +1678,40 @@
         }
       }
     },
+    "Entfernen" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remove"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Quitar"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Supprimer"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verwijderen"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Remover"
+          }
+        }
+      }
+    },
     "Erneut prüfen" : {
       "localizations" : {
         "en" : {
@@ -1435,6 +1810,74 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Não foram encontradas fotografias nem vídeos."
+          }
+        }
+      }
+    },
+    "Exakte Treffer überspringen" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Skip exact matches"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Omitir coincidencias exactas"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ignorer les correspondances exactes"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Exacte matches overslaan"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ignorar correspondências exatas"
+          }
+        }
+      }
+    },
+    "Fehlende Treffer sind bis zu einem vollständigen, aktuellen Scan unsicher." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A missing match is uncertain until a complete current scan."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "La ausencia de coincidencia es incierta hasta un análisis completo actual."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "L’absence de correspondance est incertaine jusqu’à une analyse complète à jour."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Een ontbrekende match is onzeker tot een volledige actuele scan."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A ausência de correspondência é incerta até uma análise completa atual."
           }
         }
       }
@@ -1679,6 +2122,40 @@
         }
       }
     },
+    "Für den ausgewählten Modus werden berechtigte Nextcloud-Dateien vollständig gehasht. Das Laden kann iCloud-Originale herunterladen und benötigt vorübergehend Gerätespeicher. Fingerprints und externe Verknüpfungen bleiben bis zu deiner gezielten Löschung gespeichert. Upload-all führt keine zusätzlichen Abgleichsabfragen aus." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Eligible Nextcloud files are fully hashed. This may download iCloud originals and use temporary storage. Fingerprints and external links remain until deleted. Upload all makes no matching requests."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Los archivos aptos se analizan por completo. Puede descargar originales de iCloud y usar almacenamiento temporal. Las huellas y vínculos permanecen hasta eliminarlos. Subir todo no consulta el índice."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Les fichiers éligibles sont entièrement hachés. Cela peut télécharger des originaux iCloud et utiliser du stockage temporaire. Les empreintes et liens restent jusqu’à suppression. Tout téléverser ne consulte pas l’index."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Geschikte Nextcloud-bestanden worden volledig gehasht. Dit kan iCloud-originelen downloaden en tijdelijk opslag gebruiken. Vingerafdrukken en koppelingen blijven tot verwijdering. Alles uploaden doet geen vergelijkingsverzoeken."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Os ficheiros elegíveis são totalmente analisados. Pode descarregar originais do iCloud e usar armazenamento temporário. As impressões e ligações ficam até serem eliminadas. Carregar tudo não consulta o índice."
+          }
+        }
+      }
+    },
     "Für diese Ansicht sind keine freigegebenen Fotos oder Videos verfügbar." : {
       "localizations" : {
         "en" : {
@@ -1918,6 +2395,74 @@
         }
       }
     },
+    "Jetzt vollständig prüfen" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Run full check now"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Comprobar todo ahora"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vérifier intégralement"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nu volledig controleren"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verificar tudo agora"
+          }
+        }
+      }
+    },
+    "Kein fehlender Treffer wird aus einem alten, unvollständigen oder unklaren Scan abgeleitet. Mit Upload fortfahren lädt nur die ungeklärten Dateien normal hoch." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Old, incomplete, or uncertain scans never prove a file is missing. Continue uploads only unresolved files normally."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Un análisis antiguo, incompleto o incierto no prueba ausencias. Continuar sube normalmente solo archivos sin resolver."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Une analyse ancienne, incomplète ou incertaine ne prouve pas une absence. Continuer envoie normalement les fichiers non résolus."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Oude, onvolledige of onzekere scans bewijzen geen ontbrekend bestand. Doorgaan uploadt alleen onopgeloste bestanden normaal."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Uma análise antiga, incompleta ou incerta não prova ausências. Continuar carrega normalmente apenas ficheiros por resolver."
+          }
+        }
+      }
+    },
     "Keine Alben" : {
       "localizations" : {
         "en" : {
@@ -1982,6 +2527,46 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Sem conteúdos"
+          }
+        }
+      }
+    },
+    "Letzter vollständiger Scan: %@ · gültig bis %@" : {
+      "localizations" : {
+        "de" : {
+          "stringUnit" : {
+            "state" : "new",
+            "value" : "Letzter vollständiger Scan: %1$@ · gültig bis %2$@"
+          }
+        },
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Last complete scan: %1$@ · valid until %2$@"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Último análisis completo: %1$@ · válido hasta %2$@"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Dernière analyse complète : %1$@ · valide jusqu’au %2$@"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Laatste volledige scan: %1$@ · geldig tot %2$@"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Última análise completa: %1$@ · válido até %2$@"
           }
         }
       }
@@ -2122,6 +2707,40 @@
         }
       }
     },
+    "Mit Upload fortfahren" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Continue with upload"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Continuar con la carga"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Continuer le téléversement"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Doorgaan met uploaden"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Continuar com o carregamento"
+          }
+        }
+      }
+    },
     "Mobile Daten für Übertragungen verwenden" : {
       "localizations" : {
         "en" : {
@@ -2220,6 +2839,108 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Nextcloud"
+          }
+        }
+      }
+    },
+    "Nextcloud-Ordner werden geladen …" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Loading Nextcloud folders…"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cargando carpetas Nextcloud…"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chargement des dossiers Nextcloud…"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nextcloud-mappen laden…"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A carregar pastas Nextcloud…"
+          }
+        }
+      }
+    },
+    "Noch kein vollständiger Fingerprint-Scan." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "No complete fingerprint scan yet."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aún no hay análisis completo de huellas."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aucune analyse complète des empreintes pour le moment."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Nog geen volledige vingerafdrukscan."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ainda não há análise completa de impressões digitais."
+          }
+        }
+      }
+    },
+    "Nur eine bestätigte Bytegleichheit darf übersprungen werden. Unsichere Dateien werden erst nach deiner Entscheidung normal hochgeladen." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Only confirmed byte equality may skip. Uncertain files upload normally only after you choose."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Solo la igualdad de bytes confirmada permite omitir. Los archivos inciertos se suben normalmente tras tu decisión."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Seule une égalité d’octets confirmée permet d’ignorer. Les fichiers incertains sont envoyés normalement après votre choix."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Alleen bevestigde bytegelijkheid mag overslaan. Onzekere bestanden worden pas na jouw keuze normaal geüpload."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Só a igualdade de bytes confirmada permite ignorar. Ficheiros incertos são carregados normalmente após a sua decisão."
           }
         }
       }
@@ -2395,6 +3116,40 @@
         }
       }
     },
+    "Prüfen und übernehmen" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Check and import"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Comprobar e importar"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vérifier et importer"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Controleren en importeren"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Verificar e importar"
+          }
+        }
+      }
+    },
     "Quellen-ID" : {
       "localizations" : {
         "en" : {
@@ -2425,6 +3180,40 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Source-ID"
+          }
+        }
+      }
+    },
+    "Schließen" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Close"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cerrar"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fermer"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Sluiten"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fechar"
           }
         }
       }
@@ -2908,6 +3697,176 @@
         }
       }
     },
+    "Vergleichsordner hinzufügen" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Add comparison folder"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Añadir carpeta de comparación"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ajouter un dossier de comparaison"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vergelijkingsmap toevoegen"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Adicionar pasta de comparação"
+          }
+        }
+      }
+    },
+    "Vergleichsordner werden geladen …" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Loading comparison folders…"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Cargando carpetas de comparación…"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Chargement des dossiers de comparaison…"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vergelijkingsmappen laden…"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A carregar pastas de comparação…"
+          }
+        }
+      }
+    },
+    "Vergleichsordner werden vollständig geprüft …" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Scanning comparison folders…"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Analizando carpetas de comparación…"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Analyse complète des dossiers de comparaison…"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Vergelijkingsmappen volledig scannen…"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "A analisar pastas de comparação…"
+          }
+        }
+      }
+    },
+    "Vorhandene Dateien" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Existing files"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Archivos existentes"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Fichiers existants"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Bestaande bestanden"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Ficheiros existentes"
+          }
+        }
+      }
+    },
+    "Wähle zuerst einen persönlichen Nextcloud-Ordner aus." : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choose a personal Nextcloud folder first."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Elige primero una carpeta personal de Nextcloud."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Choisissez d’abord un dossier Nextcloud personnel."
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Kies eerst een persoonlijke Nextcloud-map."
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Escolha primeiro uma pasta pessoal do Nextcloud."
+          }
+        }
+      }
+    },
     "Warte auf Freigabe in Nextcloud …" : {
       "localizations" : {
         "en" : {
@@ -2972,6 +3931,40 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "À espera de Wi‑Fi…"
+          }
+        }
+      }
+    },
+    "Warten/Wiederholen" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wait and retry"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Esperar/Reintentar"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Attendre/Réessayer"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Wachten/opnieuw proberen"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aguardar/Tentar novamente"
           }
         }
       }
@@ -3143,6 +4136,74 @@
           "stringUnit" : {
             "state" : "machine_translated",
             "value" : "Permitir acesso às fotografias"
+          }
+        }
+      }
+    },
+    "Zurück" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Back"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Atrás"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Retour"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Terug"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Voltar"
+          }
+        }
+      }
+    },
+    "Zustimmen und fortfahren" : {
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Agree and continue"
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aceptar y continuar"
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Accepter et continuer"
+          }
+        },
+        "nl" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Akkoord en doorgaan"
+          }
+        },
+        "pt" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "Aceitar e continuar"
           }
         }
       }

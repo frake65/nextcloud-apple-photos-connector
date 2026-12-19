@@ -17,6 +17,8 @@ struct ConnectionView: View {
                     .focused($focusedField, equals: .server)
                 if model.hasConfiguredConnection {
                     Button("Verbindung trennen", role: .destructive) { model.disconnect() }
+                    Button("Login Flow erneut ausführen") { model.startBrowserLogin() }
+                        .disabled(model.loginFlowState == .starting || model.loginFlowState == .waiting)
                 } else {
                     Button("Mit Nextcloud anmelden") { model.startBrowserLogin() }
                         .disabled(model.server.isEmpty || model.loginFlowState == .starting || model.loginFlowState == .waiting)
@@ -29,7 +31,8 @@ struct ConnectionView: View {
                 } else if case .connected = model.loginFlowState {
                     Text("Verbunden als \(model.username)")
                 } else if model.loginFlowState == .failed {
-                    Text("Die Anmeldung konnte nicht abgeschlossen werden.").font(.footnote).foregroundStyle(.red)
+                    Text(model.loginFailure?.message ?? "Die Anmeldung ist fehlgeschlagen. Starte den Login erneut.")
+                        .font(.footnote).foregroundStyle(.red)
                 }
             }
 

@@ -126,6 +126,12 @@ final class IOSConnectionPreferences {
         try passwordStore.delete(account: account(server: server, username: username))
     }
 
+    func updateUserID(_ userID: String, server: String, username: String, sourceId: UUID, targetDirectory: String) throws {
+        let normalizedServer = server.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let details = IOSConnectionDetails(server: normalizedServer, username: username, sourceId: sourceId, userId: userID, targetDirectory: targetDirectory)
+        defaults.set(try JSONEncoder().encode(details), forKey: key)
+    }
+
     private func account(server: String, username: String) -> String {
         "\(server.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/")).lowercased())|\(username)"
     }
@@ -160,6 +166,40 @@ enum IOSConnectionState: Equatable {
     }
 }
 
+enum IOSLoginFailure: Equatable {
+    case network, timeout, invalidResponse, invalidConfiguration, credentialStorage, connectionVerification, server(Int), unexpected
+
+    var message: String {
+        switch self {
+        case .network: "Netzwerkfehler während der Anmeldung. Prüfe die Verbindung und starte den Login erneut."
+        case .timeout: "Die Freigabe wurde nicht rechtzeitig empfangen. Starte den Login erneut."
+        case .invalidResponse: "Nextcloud hat eine ungültige Login-Antwort geliefert. Starte den Login erneut."
+        case .invalidConfiguration: "Prüfe Serveradresse und Quellen-ID, bevor du den Login erneut startest."
+        case .credentialStorage: "Die Zugangsdaten konnten nicht sicher gespeichert werden. Starte den Login erneut."
+        case .connectionVerification: "Die Zugangsdaten wurden sicher gespeichert, aber die Verbindung konnte nicht bestätigt werden. Prüfe die Verbindung oder starte den Login erneut."
+        case .server(let status): "Nextcloud hat die Anmeldung mit HTTP \(status) abgelehnt. Prüfe die Serververbindung und starte den Login erneut."
+        case .unexpected: "Die Anmeldung ist unerwartet fehlgeschlagen. Starte den Login erneut."
+        }
+    }
+
+    var diagnosticLabel: String {
+        switch self {
+        case .network: "network"
+        case .timeout: "timeout"
+        case .invalidResponse: "invalidResponse"
+        case .invalidConfiguration: "invalidConfiguration"
+        case .credentialStorage: "credentialStorage"
+        case .connectionVerification: "connectionVerification"
+        case .server(let status): "serverHTTP_\(status)"
+        case .unexpected: "unexpected"
+        }
+    }
+}
+
+private enum IOSLoginCompletionError: Error {
+    case validationFailed, credentialStorage
+}
+
 @MainActor
 final class IOSConnectionModel: ObservableObject {
     @Published var server: String
@@ -170,15 +210,32 @@ final class IOSConnectionModel: ObservableObject {
     @Published private(set) var userId: String?
     @Published var useCellularForTransfers: Bool
     @Published private(set) var loginFlowState: IOSLoginFlowState = .idle
+    @Published private(set) var loginFailure: IOSLoginFailure?
     @Published private(set) var state: IOSConnectionState = .notConfigured
     @Published var isShowingSaveError = false
     private let preferences: IOSConnectionPreferences
     private var loginTask: Task<Void, Never>?
+    private var loginPollTask: Task<LoginFlowCredentials, Error>?
+    private var loginAttempts = IOSLoginAttemptGate()
     private var validatedConnection: (server: String, username: String, password: String)?
+    private let loginServiceFactory: () -> NextcloudLoginFlowService
+    private let browserOpener: (URL) async -> Bool
+    private let userIDResolver: (URL, String, String) async throws -> String
+    private let connectionValidator: (ConnectorConnection) async -> ConnectionValidation
 
-    init(preferences: IOSConnectionPreferences = IOSConnectionPreferences()) {
+    init(
+        preferences: IOSConnectionPreferences = IOSConnectionPreferences(),
+        loginServiceFactory: @escaping () -> NextcloudLoginFlowService = { NextcloudLoginFlowService() },
+        browserOpener: @escaping (URL) async -> Bool = { await UIApplication.shared.open($0) },
+        userIDResolver: @escaping (URL, String, String) async throws -> String = { try await IOSConnectionModel.fetchUserID(server: $0, loginName: $1, appPassword: $2) },
+        connectionValidator: @escaping (ConnectorConnection) async -> ConnectionValidation = { await NextcloudConnectionClient(connection: $0).validate() }
+    ) {
         IOSImportDiagnostics.log("[Startup] IOSConnectionModel init begin")
         self.preferences = preferences
+        self.loginServiceFactory = loginServiceFactory
+        self.browserOpener = browserOpener
+        self.userIDResolver = userIDResolver
+        self.connectionValidator = connectionValidator
         let saved = preferences.load()
         server = saved.details.server
         username = saved.details.username
@@ -191,7 +248,7 @@ final class IOSConnectionModel: ObservableObject {
         IOSImportDiagnostics.log("[Startup] IOSConnectionModel init end")
     }
 
-    deinit { loginTask?.cancel() }
+    deinit { loginTask?.cancel(); loginPollTask?.cancel() }
 
     var parsedSourceId: UUID? { UUID(uuidString: sourceId.trimmingCharacters(in: .whitespacesAndNewlines)) }
     var hasConfiguredConnection: Bool { !server.isEmpty && !username.isEmpty && !password.isEmpty }
@@ -211,8 +268,14 @@ final class IOSConnectionModel: ObservableObject {
            validatedConnection.password == password {
             return
         }
+        if loginAttempts.activeID != nil {
+            // Editing connection details invalidates the in-flight flow; its
+            // late poll response must never be stored against edited settings.
+            cancelBrowserLogin()
+        }
         self.validatedConnection = nil
         loginFlowState = .idle
+        loginFailure = nil
         state = server.isEmpty || username.isEmpty || password.isEmpty ? .notConfigured : .notTested
     }
     func markConnectionValidated(userID: String? = nil) {
@@ -241,56 +304,143 @@ final class IOSConnectionModel: ObservableObject {
     }
 
     func startBrowserLogin() {
-        loginTask?.cancel()
+        guard loginFlowState == .idle || loginFlowState == .failed || isConnectedLoginFlow,
+              parsedSourceId != nil,
+              let attemptID = loginAttempts.begin() else { return }
+        // Publish this synchronously so a second tap cannot cancel or replace
+        // the in-flight browser approval/polling operation.
+        loginFlowState = .starting
+        loginFailure = nil
         loginTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            let serverHost = URL(string: server)?.host ?? "invalid"
-            IOSImportDiagnostics.log("login.start host=\(serverHost)")
-            loginFlowState = .starting
+            guard loginAttempts.isCurrent(attemptID) else { return }
+            var failurePhase = "start"
+            var pollTask: Task<LoginFlowCredentials, Error>?
             do {
-                let service = NextcloudLoginFlowService()
+                let service = loginServiceFactory()
+                IOSImportDiagnostics.log("flow_started")
                 let start = try await service.initiate(server: server)
-                let loginHost = start.login.host ?? "unknown"
-                IOSImportDiagnostics.log("browser.open host=\(loginHost)")
-                guard await UIApplication.shared.open(start.login) else { throw LoginFlowError.network }
+                try ensureCurrentLoginAttempt(attemptID)
+                // Start polling before handing control to the browser so approval
+                // cannot race ahead of the first poll. The task belongs to this
+                // long-lived model, not to the SwiftUI view being backgrounded.
+                let startedPollTask = Task { try await service.poll(start) }
+                pollTask = startedPollTask
+                loginPollTask = startedPollTask
+                failurePhase = "browser"
+                guard await browserOpener(start.login) else { throw LoginFlowError.network }
+                IOSImportDiagnostics.log("browser_opened")
+                try ensureCurrentLoginAttempt(attemptID)
                 loginFlowState = .waiting
-                let credentials = try await service.poll(start)
-                let credentialHost = credentials.server.host ?? "unknown"
-                IOSImportDiagnostics.log("credentials.decode.success host=\(credentialHost)")
-                IOSImportDiagnostics.log("canonicalUser.resolve.start")
-                let userID = try await Self.fetchUserID(server: credentials.server, loginName: credentials.loginName, appPassword: credentials.appPassword)
-                IOSImportDiagnostics.log("canonicalUser.resolve.end")
-                let connection = try ConnectorConnection(server: credentials.server.absoluteString, authUser: credentials.loginName, davUser: userID, password: credentials.appPassword)
-                IOSImportDiagnostics.log("nextcloud.validation.start")
-                let validation = await NextcloudConnectionClient(connection: connection).validate()
-                let validationStatus = validation.statusCode.map(String.init) ?? "none"
-                IOSImportDiagnostics.log("nextcloud.validation.end result=\(validation.result) status=\(validationStatus)")
-                guard validation.result == .success else { throw LoginFlowError.http(validation.statusCode ?? 0) }
+                failurePhase = "poll"
+                let credentials = try await startedPollTask.value
+                loginPollTask = nil
+                try ensureCurrentLoginAttempt(attemptID)
                 guard let sourceID = parsedSourceId else { throw UploadError.invalidConfiguration }
-                IOSImportDiagnostics.log("credentials.store.start")
-                try preferences.save(server: credentials.server.absoluteString, username: credentials.loginName, password: credentials.appPassword, sourceId: sourceID, userId: userID, targetDirectory: targetDirectory)
-                IOSImportDiagnostics.log("credentials.store.end")
+                // Login Flow v2 returns these credentials once. Persist them to
+                // the Keychain before any follow-up request can fail.
+                failurePhase = "credentialStorage"
+                try preferences.save(server: credentials.server.absoluteString, username: credentials.loginName, password: credentials.appPassword, sourceId: sourceID, userId: nil, targetDirectory: targetDirectory)
                 server = credentials.server.absoluteString.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
                 username = credentials.loginName
                 password = credentials.appPassword
+                userId = nil
+                state = .notTested
+                IOSImportDiagnostics.log("credentials_saved")
+
+                failurePhase = "userResolution"
+                let userID = try await userIDResolver(credentials.server, credentials.loginName, credentials.appPassword)
+                try ensureCurrentLoginAttempt(attemptID)
+                let connection = try ConnectorConnection(server: credentials.server.absoluteString, authUser: credentials.loginName, davUser: userID, password: credentials.appPassword)
+                failurePhase = "connectionVerification"
+                let validation = await connectionValidator(connection)
+                try ensureCurrentLoginAttempt(attemptID)
+                let validationStatus = validation.statusCode.map(String.init) ?? "none"
+                IOSImportDiagnostics.log("connection_verification result=\(validation.result) status=\(validationStatus)")
+                guard validation.result == .success else { throw IOSLoginCompletionError.validationFailed }
+                failurePhase = "credentialMetadata"
+                do { try preferences.updateUserID(userID, server: credentials.server.absoluteString, username: credentials.loginName, sourceId: sourceID, targetDirectory: targetDirectory) }
+                catch { throw IOSLoginCompletionError.credentialStorage }
                 userId = userID
                 markConnectionValidated(userID: userID)
                 loginFlowState = .connected(userID: userID)
-            } catch is CancellationError { loginFlowState = .idle }
-            catch LoginFlowError.cancelled { loginFlowState = .idle }
+                loginFailure = nil
+                IOSImportDiagnostics.log("connection_verified")
+                _ = loginAttempts.finish(attemptID)
+                loginTask = nil
+            } catch is CancellationError {
+                pollTask?.cancel()
+                finishLoginAttempt(attemptID, state: .idle)
+            }
+            catch LoginFlowError.cancelled {
+                pollTask?.cancel()
+                finishLoginAttempt(attemptID, state: .idle)
+            }
             catch {
-                let error = error as? LoginFlowError
-                IOSImportDiagnostics.log("login.failure phase=app error=\(error.map(String.init(describing:)) ?? String(describing: type(of: error)))")
-                loginFlowState = .failed
+                guard loginAttempts.isCurrent(attemptID) else { return }
+                pollTask?.cancel()
+                loginFailure = Self.safeLoginFailure(error)
+                IOSImportDiagnostics.log("login.failure phase=\(failurePhase) category=\(loginFailure?.diagnosticLabel ?? "unexpected")")
+                finishLoginAttempt(attemptID, state: .failed)
             }
         }
     }
 
-    func cancelBrowserLogin() { loginTask?.cancel(); loginTask = nil; loginFlowState = .idle }
+    private var isConnectedLoginFlow: Bool {
+        if case .connected = loginFlowState { return true }
+        return false
+    }
+
+    private func ensureCurrentLoginAttempt(_ attemptID: UUID) throws {
+        try Task.checkCancellation()
+        guard loginAttempts.isCurrent(attemptID) else { throw LoginFlowError.cancelled }
+    }
+
+    private func finishLoginAttempt(_ attemptID: UUID, state: IOSLoginFlowState) {
+        guard loginAttempts.finish(attemptID) else { return }
+        loginPollTask?.cancel()
+        loginPollTask = nil
+        loginTask = nil
+        loginFlowState = state
+    }
+
+    private static func safeLoginFailure(_ error: Error) -> IOSLoginFailure {
+        if error is IOSKeychainError { return .credentialStorage }
+        if let error = error as? IOSLoginCompletionError {
+            switch error {
+            case .validationFailed: return .connectionVerification
+            case .credentialStorage: return .credentialStorage
+            }
+        }
+        if let error = error as? LoginFlowError {
+            switch error {
+            case .invalidServer: return .invalidConfiguration
+            case .invalidResponse, .invalidReturnedURL: return .invalidResponse
+            case .timeout: return .timeout
+            case .cancelled: return .unexpected
+            case .network: return .network
+            case .http(let status): return .server(status)
+            }
+        }
+        if error is URLError { return .network }
+        if let error = error as? UploadError, case let .http(status) = error { return .server(status) }
+        if error is UploadError { return .invalidConfiguration }
+        return .unexpected
+    }
+
+    func cancelBrowserLogin() {
+        let task = loginTask
+        loginAttempts.invalidate()
+        loginTask = nil
+        loginPollTask?.cancel()
+        loginPollTask = nil
+        loginFlowState = .idle
+        loginFailure = nil
+        task?.cancel()
+    }
 
     func disconnect() {
-        loginTask?.cancel()
-        loginTask = nil
+        cancelBrowserLogin()
 
         do {
             try preferences.deletePassword(server: server, username: username)
@@ -329,4 +479,27 @@ final class IOSConnectionModel: ObservableObject {
 enum IOSLoginFlowState: Equatable {
     case idle, starting, waiting, failed
     case connected(userID: String)
+}
+
+/// Prevents duplicate browser flows and stale tasks from completing a newer attempt.
+struct IOSLoginAttemptGate {
+    private(set) var activeID: UUID?
+
+    mutating func begin() -> UUID? {
+        guard activeID == nil else { return nil }
+        let id = UUID()
+        activeID = id
+        return id
+    }
+
+    func isCurrent(_ id: UUID) -> Bool { activeID == id }
+
+    @discardableResult
+    mutating func finish(_ id: UUID) -> Bool {
+        guard activeID == id else { return false }
+        activeID = nil
+        return true
+    }
+
+    mutating func invalidate() { activeID = nil }
 }

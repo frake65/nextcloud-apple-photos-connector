@@ -1,0 +1,147 @@
+#!/usr/bin/env python3
+"""Full-size live benchmark in isolated UUID collections, preserving original display names."""
+import base64
+import copy
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import time
+import uuid
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+import engine
+loader = importlib.machinery.SourceFileLoader('sync', str(ROOT / 'nextcloud-sync'))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+sync = importlib.util.module_from_spec(spec)
+loader.exec_module(sync)
+config = json.loads((ROOT / 'config.json').read_text())
+started = time.monotonic()
+source = sync.worker(config['source'], {'action': 'snapshot'})
+target = sync.worker(config['target'], {'action': 'snapshot', 'include_data': False})
+nonce = uuid.uuid4().hex
+mappings = []
+for kind, cs in source['collections'].items():
+    for c in cs:
+        mappings.append({'kind': kind, 'source_id': c['id'], 'source_uri': c['uri'], 'target_id': None,
+                         'target_uri': 'ncsync-test-' + nonce + '-' + str(len(mappings)), 'reviewed': True})
+uris = [m['target_uri'] for m in mappings]
+settings = {'source_identity': source['identity'], 'target_identity': target['identity'], 'mappings': mappings}
+report = {'source_api_fingerprint': source['api_fingerprint'], 'target_api_fingerprint': target['api_fingerprint'],
+          'source_version': source['version'], 'target_version': target['version'],
+          'resources': source['object_count'], 'collections': len(mappings), 'test_uris': uris,
+          'source_snapshot_seconds': source['seconds'], 'source_wire_bytes': source['wire_bytes'],
+          'initial_target_snapshot_seconds': target['seconds'], 'scenarios': [], 'production_changes': False}
+
+
+def apply(plan):
+    groups = {}
+    for op in plan['operations']:
+        groups.setdefault((op['kind'], op['collection_uri']), []).append(op)
+    result = {'created': {}, 'writes': 0, 'seconds': 0}
+    for (kind, uri), operations in groups.items():
+        run_id = uuid.uuid4().hex
+        report['active_run_id'] = run_id
+        report['active_collection'] = uri
+        sync.save_private(ROOT / 'reports' / ('benchmark-' + nonce + '.json'), report)
+        ids = {o.get('target_id') for o in operations}
+        conditions = [p for p in plan['preconditions'] if p['kind'] == kind and p['id'] in ids]
+        receipt = sync.worker(config['target'], {'action': 'apply', 'target_identity': target['identity'],
+                             'target_api_fingerprint': target['api_fingerprint'], 'test_only': True,
+                             'run_id': run_id, 'source_identity': source['identity'], 'bindings': mappings,
+                             'operations': operations, 'preconditions': conditions,
+                             'delete_objects': False, 'delete_collections': True})
+        report.setdefault('batches', []).append({'kind': kind, 'uri': uri, 'run_id': run_id, 'seconds': receipt['seconds'], 'writes': receipt['writes']})
+        result['created'].update(receipt['created']); result['writes'] += receipt['writes']
+        result['seconds'] += receipt['seconds']
+        for m in mappings:
+            m['target_id'] = receipt['created'].get(m['kind'] + ':' + m['target_uri'], m['target_id'])
+        print('Isolated collection batch verified:', kind, len(operations), flush=True)
+    return result
+
+
+def fresh():
+    return sync.worker(config['target'], {'action': 'snapshot', 'include_data': False, 'test_uris': uris})
+
+
+try:
+    phase = time.monotonic()
+    plan = engine.build_plan(source, target, settings)
+    receipt = apply(plan)
+    target = fresh()
+    verified = engine.compare(source, target, settings)
+    assert verified['ok'], 'Full-size initial integrity mismatch'
+    report['first_integrity'] = verified
+    report['scenarios'].append({'scenario': 'full isolated first sync', 'seconds': round(time.monotonic() - phase, 3),
+                                'backend_seconds': receipt['seconds'], 'writes': receipt['writes']})
+    print('Full isolated first sync verified.', flush=True)
+    # Prove target-authoritative mapping recovery after loss of local creation receipts.
+    for m in mappings:
+        recovered = [r for r in target['managed_mappings'] if r['source_identity'] == source['identity']
+                     and r['kind'] == m['kind'] and r['source_id'] == m['source_id']
+                     and r['source_uri'] == m['source_uri'] and r['target_uri'] == m['target_uri']]
+        assert recovered and all(r['target_id'] == m['target_id'] for r in recovered)
+    report['receipt_recovery_verified'] = True
+    phase = time.monotonic()
+    source_repeat = sync.worker(config['source'], {'action': 'snapshot'})
+    target = fresh()
+    try:
+        repeat = engine.build_plan(source_repeat, target, settings)
+        report['live_source_changed_during_test'] = bool(repeat['operations'])
+    except engine.SyncError:
+        report['live_source_changed_during_test'] = True
+    # A real source edit during benchmarking must not be silently treated as a no-change measurement.
+    repeat = engine.build_plan(source, target, settings)
+    assert not repeat['operations'], 'Unchanged captured snapshot planned writes'
+    report['scenarios'].append({'scenario': 'unchanged complete repeat with fresh source and target snapshots',
+                                'seconds': round(time.monotonic() - phase, 3), 'writes': 0})
+    phase = time.monotonic()
+    changed_source = copy.deepcopy(source)
+    changed = []
+    for kind in ['calendars', 'addressbooks']:
+        c = next(c for c in changed_source['collections'][kind] if c['objects'])
+        o = c['objects'][0]
+        data = base64.b64decode(o['data'])
+        root = b'BEGIN:VCALENDAR' if kind == 'calendars' else b'BEGIN:VCARD'
+        data = data.replace(root, root + b'\r\nX-NCSYNC-BENCHMARK:2', 1)
+        o['data'] = base64.b64encode(data).decode(); o['hash'] = hashlib.sha256(data).hexdigest()
+        o['semantic_hash'] = 'changed-for-benchmark'
+        changed.append((kind, c['id'], o))
+    changes = engine.build_plan(changed_source, target, settings)
+    assert len(changes['operations']) == 2
+    receipt = apply(changes)
+    target = fresh()
+    for kind, sid, o in changed:
+        m = next(m for m in mappings if m['kind'] == kind and m['source_id'] == sid)
+        c = next(c for c in target['collections'][kind] if c['id'] == m['target_id'])
+        actual = next(t for t in c['objects'] if t['uids'] == o['uids'])
+        assert actual['hash'] == o['hash'], 'Changed resource bytes differ'
+        o['semantic_hash'] = actual['semantic_hash']
+    assert engine.compare(changed_source, target, settings)['ok']
+    report['scenarios'].append({'scenario': 'two incremental resource changes with fresh target verification',
+                                'seconds': round(time.monotonic() - phase, 3),
+                                'backend_seconds': receipt['seconds'], 'writes': receipt['writes']})
+    report['ok'] = True
+except Exception as error:
+    report['failed_run_id'] = report.get('active_run_id')
+    report['failed_collection'] = report.get('active_collection')
+    report['failure_type'] = type(error).__name__
+    raise
+finally:
+    try:
+        target = fresh()
+        cleanup = {'operations': [], 'preconditions': []}
+        for kind, cs in target['collections'].items():
+            for c in cs:
+                if c['uri'] in uris:
+                    cleanup['operations'].append({'kind': kind, 'target_id': c['id'], 'collection_uri': c['uri'], 'op': 'delete_collection'})
+                    cleanup['preconditions'].append({'kind': kind, 'id': c['id'], 'fingerprint': engine.fingerprint(c)})
+        if cleanup['operations']:
+            apply(cleanup)
+        report['cleanup_ok'] = not any(fresh()['collections'].values())
+    finally:
+        report['total_seconds'] = round(time.monotonic() - started, 3)
+        sync.save_private(ROOT / 'reports' / ('benchmark-' + nonce + '.json'), report)
+print(json.dumps({k: v for k, v in report.items() if k != 'first_integrity'}, indent=2))

@@ -1,0 +1,31 @@
+#!/usr/bin/env python3
+"""Remove only test collections proven by this tool's target-side test journals."""
+import importlib.machinery
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import uuid
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+import engine
+loader = importlib.machinery.SourceFileLoader('sync', str(ROOT / 'nextcloud-sync'))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+sync = importlib.util.module_from_spec(spec)
+loader.exec_module(sync)
+config = json.loads((ROOT / 'config.json').read_text())
+target = sync.worker(config['target'], {'action': 'snapshot', 'recover_test_artifacts': True, 'include_data': False})
+ops, conditions = [], []
+for kind, cs in target['collections'].items():
+    for c in cs:
+        assert c['uri'] in target['selection']
+        ops.append({'kind': kind, 'target_id': c['id'], 'collection_uri': c['uri'], 'op': 'delete_collection'})
+        conditions.append({'kind': kind, 'id': c['id'], 'fingerprint': engine.fingerprint(c)})
+if ops:
+    receipt = sync.worker(config['target'], {'action': 'apply', 'target_identity': target['identity'],
+                         'target_api_fingerprint': target['api_fingerprint'], 'test_only': True,
+                         'run_id': uuid.uuid4().hex, 'operations': ops, 'preconditions': conditions,
+                         'delete_objects': True, 'delete_collections': True})
+    print('Removed own journaled test collections:', receipt['writes'])
+else:
+    print('No active journaled test collections remain.')

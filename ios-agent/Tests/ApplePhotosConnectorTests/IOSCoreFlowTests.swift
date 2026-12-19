@@ -1,4 +1,5 @@
 import Foundation
+import Security
 import XCTest
 @testable import ApplePhotosConnector
 import InventoryCore
@@ -1096,6 +1097,32 @@ final class IOSCoreFlowTests: XCTestCase {
         guard case .unverified = second else { return XCTFail("incomplete coverage must be unverified") }
     }
 
+    func testIOSReconciliationPreflightReusesFreshCompletedFolderScan() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "test-only")
+        let now = ISO8601DateFormatter().date(from: "2026-10-30T15:00:00Z")!
+        let folders = Data(#"{"folders":[{"folderId":197,"state":"available","coverage":{"state":"complete","lastCompleteScanAt":"2026-10-30T14:30:00Z"}}]}"#.utf8)
+        let transport = ScanCoverageTransport(responses: [DAVResponse(status: 200, data: folders)])
+        let completed = try await IOSReconciliationClient(connection: connection, transport: transport).ensureFreshScan(197, now: now)
+
+        XCTAssertTrue(completed)
+        let methods = await transport.methods()
+        XCTAssertEqual(methods, ["GET"], "fresh coverage should not start another scan")
+    }
+
+    func testIOSExplicitFullScanStillStartsWhenCoverageIsFresh() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "test-only")
+        let scanID = "550e8400-e29b-41d4-a716-446655440099"
+        let started = Data("{\"scan\":{\"scanId\":\"\(scanID)\",\"state\":\"queued\"}}".utf8)
+        let completed = Data("{\"scan\":{\"scanId\":\"\(scanID)\",\"state\":\"completed\"}}".utf8)
+        let transport = ScanCoverageTransport(responses: [DAVResponse(status: 202, data: started), DAVResponse(status: 200, data: completed)])
+        let result = try await IOSReconciliationClient(connection: connection, transport: transport).scan(197, waitLimit: 1)
+
+        XCTAssertEqual(result.scanID, scanID)
+        XCTAssertEqual(result.state, .completed)
+        let methods = await transport.methods()
+        XCTAssertEqual(methods, ["POST", "GET"], "the explicit scan-now action must force a scan")
+    }
+
     func testReconciliationTransportRetryUsesSameIdempotencyKey() async throws {
         let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
         let response = Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"match","reason":"exact_match","linked":true,"coverage":{"folders":[{"folderId":1,"state":"complete-current"}]}}]}"#.utf8)
@@ -1140,7 +1167,7 @@ final class IOSCoreFlowTests: XCTestCase {
         guard case .unverifiedRequiresFreshInventory(let message)? = decisions["8"] else {
             return XCTFail("an item-level ticket error must remain unverified and require fresh inventory")
         }
-        XCTAssertTrue(message.contains("Uploadticket"))
+        XCTAssertTrue(decisions["8"]?.unverifiedMessage?.contains("Uploadticket") ?? false)
         XCTAssertFalse(decisions["8"]?.allowsRetryWithCurrentBatch ?? true)
     }
 
@@ -1199,7 +1226,7 @@ final class IOSCoreFlowTests: XCTestCase {
             _ = try await firstJournal.stage(signature: signature, index: index, sourceURL: payload)
         }
         let firstBatcher = IOSReconciliationBatcher(client: IOSReconciliationClient(connection: connection, transport: transport),
-            sourceID: "source", runID: "run", folderIDs: [1], journal: firstJournal)
+            sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", folderIDs: [1], journal: firstJournal)
         let firstResult = try await firstBatcher.reconcile(items: items, signature: signature)
         XCTAssertTrue(firstResult.values.allSatisfy { if case .unverified = $0 { return true }; return false })
         let savedManifest = await firstJournal.manifest(signature: signature)
@@ -1211,7 +1238,7 @@ final class IOSCoreFlowTests: XCTestCase {
         let resumedManifest = try await resumedJournal.prepare(signature: signature, members: members)
         XCTAssertEqual(resumedManifest.idempotencyKey, savedKey)
         let resumedBatcher = IOSReconciliationBatcher(client: IOSReconciliationClient(connection: connection, transport: transport),
-            sourceID: "source", runID: "run", folderIDs: [1], journal: resumedJournal)
+            sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", folderIDs: [1], journal: resumedJournal)
         _ = try await resumedBatcher.reconcile(items: items, signature: signature)
         let keys = await transport.capturedKeys()
         XCTAssertEqual(keys.count, 3)
@@ -1279,7 +1306,7 @@ final class IOSCoreFlowTests: XCTestCase {
         guard case .unverifiedRequiresFreshInventory(let message)? = decisions["2"] else {
             return XCTFail("the item-level ticket failure must be unverified and mapped to its asset")
         }
-        XCTAssertTrue(message.contains("Uploadticket"))
+        XCTAssertTrue(decisions["2"]?.unverifiedMessage?.contains("Uploadticket") ?? false)
         XCTAssertFalse(decisions["2"]?.allowsRetryWithCurrentBatch ?? true)
         XCTAssertEqual(decisions["3"], .upload)
     }
@@ -1306,7 +1333,7 @@ final class IOSCoreFlowTests: XCTestCase {
         let transport = SequenceReconciliationTransport(responses: [try JSONSerialization.data(withJSONObject: ["protocol": 1, "results": responseRows])])
         let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
         let batcher = IOSReconciliationBatcher(client: IOSReconciliationClient(connection: connection, transport: transport),
-            sourceID: "source", runID: "run", folderIDs: [1, 3], journal: journal)
+            sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", folderIDs: [1, 3], journal: journal)
         let decisions = try await batcher.reconcile(items: items, signature: signature)
         XCTAssertEqual(decisions.count, 10)
         let sentKeys = await transport.capturedKeys()
@@ -1436,7 +1463,12 @@ final class IOSCoreFlowTests: XCTestCase {
         }
         XCTAssertFalse(result["7"]?.allowsRetryWithCurrentBatch ?? true)
         XCTAssertNotNil(result["7"]?.unverifiedMessage, "an expired ticket cannot become an exact-match skip")
-        XCTAssertTrue(message.contains("abgelaufen") && message.contains("neu starten") && message.contains("normalen Uploadpfad"),
+        let guidance = result["7"]?.unverifiedMessage ?? ""
+        let localizedGuidance = guidance.lowercased()
+        let explainsExpiredTicket = ["expired", "abgelaufen", "verlopen", "caducado", "expirou", "expiré"].contains { localizedGuidance.contains($0) }
+        let warnsNormalUploadMayFail = ["may also fail", "kann ebenfalls scheitern", "kan ook mislukken", "también puede fallar", "também pode falhar", "peut aussi échouer"].contains { localizedGuidance.contains($0) }
+        let explainsNewTickets = ["start again to receive new tickets", "starte ihn neu", "start opnieuw om nieuwe tickets", "vuelve a empezar para obtener tickets nuevos", "inicia novamente para obter novos tickets", "recommencez pour obtenir de nouveaux tickets"].contains { localizedGuidance.contains($0) }
+        XCTAssertTrue(explainsExpiredTicket && warnsNormalUploadMayFail && explainsNewTickets,
             "the user must be told that normal upload can fail and that a new import issues new tickets")
 
         let invalidTransport = SequenceReconciliationTransport(responses: [])
@@ -1546,6 +1578,186 @@ final class IOSCoreFlowTests: XCTestCase {
         XCTAssertEqual(IOSConnectionState(validation: .appMissing), .appMissing)
         XCTAssertEqual(IOSConnectionState(validation: .tlsOrNetworkError), .networkError)
         XCTAssertEqual(IOSConnectionState(validation: .unavailable), .serverUnavailable)
+    }
+
+    func testLoginAttemptGateRejectsDuplicateStartsAndIgnoresStaleCompletion() throws {
+        var gate = IOSLoginAttemptGate()
+        let first = try XCTUnwrap(gate.begin())
+        XCTAssertNil(gate.begin(), "a second tap must not cancel or replace the browser flow")
+        XCTAssertTrue(gate.isCurrent(first))
+
+        gate.invalidate() // explicit user cancellation
+        let second = try XCTUnwrap(gate.begin())
+        XCTAssertNotEqual(first, second)
+        XCTAssertFalse(gate.finish(first), "late completion from the cancelled flow must be ignored")
+        XCTAssertTrue(gate.isCurrent(second), "stale completion must not clear the active attempt")
+        XCTAssertTrue(gate.finish(second))
+        XCTAssertNil(gate.activeID)
+    }
+
+    @MainActor
+    func testLoginPollStartsBeforeBrowserReturnsAndCredentialsSaveBeforeValidation() async throws {
+        let store = LoginTestPasswordStore()
+        let suite = "apc-ios-login-order-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let preferences = IOSConnectionPreferences(defaults: defaults, passwordStore: store)
+        let transport = IOSLoginScriptTransport(responses: [loginStartResponse, loginCredentialsResponse])
+        let model = IOSConnectionModel(
+            preferences: preferences,
+            loginServiceFactory: { NextcloudLoginFlowService(transport: transport, pollInterval: .milliseconds(1), timeout: .seconds(2)) },
+            browserOpener: { _ in
+                await transport.waitForPollRequest()
+                return true // returning from the external browser
+            },
+            userIDResolver: { _, _, _ in
+                XCTAssertTrue(store.hasSavedCredentials, "the one-time response must be in secure storage before follow-up requests")
+                return "canonical-user"
+            },
+            connectionValidator: { _ in
+                XCTAssertTrue(store.hasSavedCredentials, "connection validation must run only after secure storage")
+                return ConnectionValidation(result: .success, statusCode: 200)
+            }
+        )
+        model.server = "https://cloud.example"
+        model.startBrowserLogin()
+
+        for _ in 0..<2_000 where model.loginFlowState != .connected(userID: "canonical-user") {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+
+        let pollRequests = await transport.pollRequestCount
+        XCTAssertEqual(pollRequests, 1, "polling begins while the browser handoff is still pending")
+        XCTAssertEqual(model.loginFlowState, .connected(userID: "canonical-user"))
+        XCTAssertEqual(model.state, .connected)
+        XCTAssertEqual(model.loginFailure, nil)
+        XCTAssertTrue(store.hasSavedCredentials)
+    }
+
+    @MainActor
+    func testLoginDoubleTapStartsOneFlowAndStaleAttemptCannotFinishReplacement() async throws {
+        let store = LoginTestPasswordStore()
+        let suite = "apc-ios-login-gate-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let transport = IOSLoginScriptTransport(responses: [loginStartResponse, loginCredentialsResponse])
+        let model = IOSConnectionModel(
+            preferences: IOSConnectionPreferences(defaults: defaults, passwordStore: store),
+            loginServiceFactory: { NextcloudLoginFlowService(transport: transport, pollInterval: .milliseconds(1), timeout: .seconds(2)) },
+            browserOpener: { _ in await transport.waitForPollRequest(); return true },
+            userIDResolver: { _, _, _ in "canonical-user" },
+            connectionValidator: { _ in ConnectionValidation(result: .success) }
+        )
+        model.server = "https://cloud.example"
+        model.startBrowserLogin()
+        model.startBrowserLogin()
+
+        for _ in 0..<2_000 where model.loginFlowState != .connected(userID: "canonical-user") {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+
+        let startRequests = await transport.startRequestCount
+        let pollRequests = await transport.pollRequestCount
+        XCTAssertEqual(startRequests, 1)
+        XCTAssertEqual(pollRequests, 1)
+        XCTAssertEqual(model.loginFlowState, .connected(userID: "canonical-user"))
+    }
+
+    @MainActor
+    func testIndependentLoginCanStartAgainAfterConnectedAttempt() async throws {
+        let store = LoginTestPasswordStore()
+        let suite = "apc-ios-login-independent-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let transport = IOSLoginScriptTransport(responses: [loginStartResponse, loginCredentialsResponse, loginStartResponse, loginCredentialsResponse])
+        let model = IOSConnectionModel(
+            preferences: IOSConnectionPreferences(defaults: defaults, passwordStore: store),
+            loginServiceFactory: { NextcloudLoginFlowService(transport: transport, pollInterval: .milliseconds(1), timeout: .seconds(2)) },
+            browserOpener: { _ in await transport.waitForPollRequest(); return true },
+            userIDResolver: { _, _, _ in "canonical-user" },
+            connectionValidator: { _ in ConnectionValidation(result: .success) }
+        )
+        model.server = "https://cloud.example"
+        model.startBrowserLogin()
+        for _ in 0..<2_000 where model.loginFlowState != .connected(userID: "canonical-user") {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        XCTAssertEqual(model.loginFlowState, .connected(userID: "canonical-user"))
+
+        model.startBrowserLogin()
+        for _ in 0..<2_000 {
+            let starts = await transport.startRequestCount
+            if starts == 2, model.loginFlowState == .connected(userID: "canonical-user") { break }
+            try await Task.sleep(for: .milliseconds(1))
+        }
+
+        let starts = await transport.startRequestCount
+        let polls = await transport.pollRequestCount
+        XCTAssertEqual(starts, 2, "a connected account can perform a fresh independent Login Flow v2 attempt")
+        XCTAssertEqual(polls, 2)
+        XCTAssertEqual(model.loginFlowState, .connected(userID: "canonical-user"))
+    }
+
+    @MainActor
+    func testLateOneTimeResponseFromCancelledAttemptIsNotStored() async throws {
+        let store = LoginTestPasswordStore()
+        let suite = "apc-ios-login-stale-response-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let transport = DeferredIOSLoginTransport(startResponse: loginStartResponse)
+        let model = IOSConnectionModel(
+            preferences: IOSConnectionPreferences(defaults: defaults, passwordStore: store),
+            loginServiceFactory: { NextcloudLoginFlowService(transport: transport, pollInterval: .milliseconds(1), timeout: .seconds(2)) },
+            browserOpener: { _ in await transport.waitForPollRequest(); return true },
+            userIDResolver: { _, _, _ in "canonical-user" },
+            connectionValidator: { _ in ConnectionValidation(result: .success) }
+        )
+        model.server = "https://cloud.example"
+        model.startBrowserLogin()
+        await transport.waitForPollRequest()
+        model.cancelBrowserLogin()
+        await transport.returnOneTimeCredentials(loginCredentialsResponse)
+        try await Task.sleep(for: .milliseconds(20))
+
+        XCTAssertEqual(model.loginFlowState, .idle)
+        XCTAssertNotEqual(model.state, .connected)
+        XCTAssertFalse(store.hasSavedCredentials, "a late response from an invalidated attempt cannot overwrite credentials")
+    }
+
+    @MainActor
+    func testOneTimeCredentialsAreStoredFailureIsVisibleAndCannotMarkConnected() async throws {
+        let store = LoginTestPasswordStore(failsToSave: true)
+        let suite = "apc-ios-login-keychain-failure-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let transport = IOSLoginScriptTransport(responses: [loginStartResponse, loginCredentialsResponse])
+        var followUpCalled = false
+        let model = IOSConnectionModel(
+            preferences: IOSConnectionPreferences(defaults: defaults, passwordStore: store),
+            loginServiceFactory: { NextcloudLoginFlowService(transport: transport, pollInterval: .milliseconds(1), timeout: .seconds(2)) },
+            browserOpener: { _ in await transport.waitForPollRequest(); return true },
+            userIDResolver: { _, _, _ in followUpCalled = true; return "canonical-user" },
+            connectionValidator: { _ in ConnectionValidation(result: .success) }
+        )
+        model.server = "https://cloud.example"
+        model.startBrowserLogin()
+
+        for _ in 0..<2_000 where model.loginFlowState != .failed {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+
+        XCTAssertEqual(model.loginFailure, .credentialStorage)
+        XCTAssertFalse(followUpCalled, "a one-time credential response must be stored before any follow-up request")
+        XCTAssertNotEqual(model.state, .connected)
+        XCTAssertFalse(model.hasConfiguredConnection)
+    }
+
+    private var loginStartResponse: DAVResponse {
+        DAVResponse(status: 200, data: Data(#"{"poll":{"token":"private-test-token","endpoint":"https://cloud.example/private-poll-path"},"login":"https://cloud.example/private-browser-path"}"#.utf8))
+    }
+
+    private var loginCredentialsResponse: DAVResponse {
+        DAVResponse(status: 200, data: Data(#"{"server":"https://cloud.example","loginName":"synthetic-user","appPassword":"synthetic-password"}"#.utf8))
     }
 
     @MainActor
@@ -1956,6 +2168,56 @@ private actor TestFolderCallCounter {
 
 private enum SchedulerTestError: Error { case failed }
 
+private final class LoginTestPasswordStore: IOSPasswordStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private let failsToSave: Bool
+    private var saved: [String: String] = [:]
+    init(failsToSave: Bool = false) { self.failsToSave = failsToSave }
+    var hasSavedCredentials: Bool { lock.lock(); defer { lock.unlock() }; return !saved.isEmpty }
+    func save(_ password: String, account: String) throws {
+        lock.lock(); defer { lock.unlock() }
+        if failsToSave { throw IOSKeychainError(status: errSecInteractionNotAllowed) }
+        saved[account] = password
+    }
+    func load(account: String) throws -> String? { lock.lock(); defer { lock.unlock() }; return saved[account] }
+    func delete(account: String) throws { lock.lock(); defer { lock.unlock() }; saved.removeValue(forKey: account) }
+}
+
+private actor IOSLoginScriptTransport: DAVTransport {
+    private var responses: [DAVResponse]
+    private(set) var startRequestCount = 0
+    private(set) var pollRequestCount = 0
+    init(responses: [DAVResponse]) { self.responses = responses }
+    func send(_ request: URLRequest, file: URL?) async throws -> DAVResponse {
+        if request.url?.path.hasSuffix("/index.php/login/v2") == true { startRequestCount += 1 }
+        else { pollRequestCount += 1 }
+        guard !responses.isEmpty else { throw URLError(.cannotParseResponse) }
+        return responses.removeFirst()
+    }
+    func waitForPollRequest() async {
+        while pollRequestCount == 0 { await Task.yield() }
+    }
+}
+
+private actor DeferredIOSLoginTransport: DAVTransport {
+    private let startResponse: DAVResponse
+    private var pollContinuation: CheckedContinuation<DAVResponse, Error>?
+    private var pollRequestStarted = false
+    init(startResponse: DAVResponse) { self.startResponse = startResponse }
+    func send(_ request: URLRequest, file: URL?) async throws -> DAVResponse {
+        if request.url?.path.hasSuffix("/index.php/login/v2") == true { return startResponse }
+        pollRequestStarted = true
+        return try await withCheckedThrowingContinuation { continuation in pollContinuation = continuation }
+    }
+    func waitForPollRequest() async {
+        while !pollRequestStarted { await Task.yield() }
+    }
+    func returnOneTimeCredentials(_ response: DAVResponse) {
+        pollContinuation?.resume(returning: response)
+        pollContinuation = nil
+    }
+}
+
 private final class TestPasswordStore: IOSPasswordStore, @unchecked Sendable {
     private let lock = NSLock()
     private var passwords: [String: String] = [:]
@@ -2023,4 +2285,22 @@ private actor SequenceReconciliationTransport: DAVTransport {
     }
     func capturedKeys() -> [String] { keys }
     func capturedBodies() -> [Data] { bodies }
+}
+
+private actor ScanCoverageTransport: DAVTransport {
+    private var responses: [DAVResponse]
+    private var requestMethods: [String] = []
+    init(responses: [DAVResponse]) { self.responses = responses }
+    func send(_ request: URLRequest, file: URL?) async throws -> DAVResponse {
+        requestMethods.append(request.httpMethod ?? "")
+        guard !responses.isEmpty else { throw URLError(.cannotParseResponse) }
+        return responses.removeFirst()
+    }
+    func send(_ request: URLRequest, file: URL?, progress: (@Sendable (Int64, Int64) -> Void)?) async throws -> DAVResponse {
+        try await send(request, file: file)
+    }
+    func send(_ request: URLRequest, file: URL?, kind: DAVRequestKind, progress: (@Sendable (Int64, Int64) -> Void)?) async throws -> DAVResponse {
+        try await send(request, file: file)
+    }
+    func methods() -> [String] { requestMethods }
 }

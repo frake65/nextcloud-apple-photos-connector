@@ -969,6 +969,7 @@ private struct InventoryReviewScreen: View {
     @State private var result: InventoryCheckResult?
     @State private var error: String?
     @State private var skipExactMatches = false
+    @State private var reconciliationScanStatuses: [String: FingerprintScanStatus] = [:]
     @State private var reconciliationFolders: [ReconciliationFolder] = []
     @State private var selectedFolderIDs = Set<Int>()
     @State private var loadingReconciliation = false
@@ -1013,6 +1014,7 @@ private struct InventoryReviewScreen: View {
                     if loadingReconciliation { ProgressView("Vergleichsordner werden geladen …") }
                     ForEach(reconciliationFolders) { folder in
                         ReconciliationFolderRow(folder: folder, selected: folderSelectionBinding(folder.folderId), disabled: loadingReconciliation,
+                            scanStatus: persistedScanStatus(for: folder.folderId),
                             refresh: { Task { await refreshFolder(folder.folderId) } },
                             remove: { Task { await removeFolder(folder.folderId) } },
                             deleteData: { deletionConfirmation = .folder(folder.folderId) })
@@ -1180,6 +1182,7 @@ private struct InventoryReviewScreen: View {
         .navigationTitle("Fotos & Videos übertragen")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Fertig") { dismiss() } } }
+        .onAppear(perform: restoreScanStatuses)
         .onChange(of: skipExactMatches) { _, enabled in
             guard enabled else { return }
             if hasAcceptedPrivacyNotice { Task { await loadReconciliationFolders() } }
@@ -1288,6 +1291,9 @@ private struct InventoryReviewScreen: View {
     private var privacyNoticeKey: String {
         "apc.ios.reconciliation.privacy.v1.\(connection.server.lowercased()).\(connection.username.lowercased())"
     }
+    private var scanStatusArchiveKey: String {
+        "apc.ios.reconciliation.scanStatuses.v1.\(connection.server.lowercased()).\(connection.username.lowercased())"
+    }
     private var hasAcceptedPrivacyNotice: Bool { UserDefaults.standard.bool(forKey: privacyNoticeKey) }
 
     private func folderSelectionBinding(_ folderID: Int) -> Binding<Bool> {
@@ -1330,12 +1336,56 @@ private struct InventoryReviewScreen: View {
         catch { folderActionError = "Der Ordner konnte nicht aus der Auswahl entfernt werden." }
     }
 
+    private func persistedScanStatuses() -> [String: FingerprintScanStatus] {
+        reconciliationScanStatuses
+    }
+
+    private func persistedScanStatus(for folderID: Int) -> FingerprintScanStatus? {
+        persistedScanStatuses()[String(folderID)]
+    }
+
+    private func saveScanStatus(_ status: FingerprintScanStatus, for folderID: Int) {
+        var statuses = persistedScanStatuses()
+        statuses[String(folderID)] = status
+        reconciliationScanStatuses = statuses
+        if let data = try? JSONEncoder().encode(statuses) {
+            UserDefaults.standard.set(data, forKey: scanStatusArchiveKey)
+        }
+    }
+
+    private func restoreScanStatuses() {
+        guard let data = UserDefaults.standard.data(forKey: scanStatusArchiveKey),
+              let statuses = try? JSONDecoder().decode([String: FingerprintScanStatus].self, from: data) else { return }
+        reconciliationScanStatuses = statuses
+    }
+
     @MainActor
     private func refreshFolder(_ id: Int) async {
         guard let client = makeReconciliationClient() else { return }
         loadingReconciliation = true; folderActionError = nil
         defer { loadingReconciliation = false }
-        do { _ = try await client.scan(id); reconciliationFolders = try await client.folders() }
+        do {
+            let initial: FingerprintScanStatus
+            if let pending = persistedScanStatus(for: id), !pending.isTerminal {
+                initial = pending
+            } else {
+                let freshFolders = try await client.folders()
+                reconciliationFolders = freshFolders
+                guard let folder = freshFolders.first(where: { $0.folderId == id }), folder.isAvailable else {
+                    folderActionError = "Der Vergleichsordner ist nicht mehr verfügbar. Es wurde kein Scan gestartet."
+                    return
+                }
+                guard let activeScanID = folder.coverage.activeScanId else {
+                    folderActionError = "Für den vorherigen Scan ist keine abfragbare Scan-ID verfügbar. Es wurde kein weiterer Scan gestartet."
+                    return
+                }
+                initial = try await client.scanStatus(activeScanID)
+                saveScanStatus(initial, for: id)
+            }
+            let status = initial.isTerminal ? initial : try await client.waitForScan(initial)
+            saveScanStatus(status, for: id)
+            reconciliationFolders = try await client.folders()
+        }
         catch { folderActionError = "Der vollständige Scan konnte nicht gestartet oder gelesen werden." }
     }
 
@@ -1433,6 +1483,7 @@ private struct ReconciliationFolderRow: View {
     let folder: ReconciliationFolder
     @Binding var selected: Bool
     let disabled: Bool
+    let scanStatus: FingerprintScanStatus?
     let refresh: () -> Void
     let remove: () -> Void
     let deleteData: () -> Void
@@ -1450,7 +1501,18 @@ private struct ReconciliationFolderRow: View {
             if !folder.isNegativeCoverageFresh {
                 Text("Fehlende Treffer sind bis zu einem vollständigen, aktuellen Scan unsicher.").font(.caption).foregroundStyle(.orange)
             }
-            Button("Jetzt vollständig prüfen", action: refresh).font(.caption).disabled(!folder.isAvailable || disabled)
+            if let scanStatus {
+                Text(scanStatus.userMessage)
+                    .font(.caption)
+                    .foregroundStyle(scanStatus.state == .failed || scanStatus.state == .incomplete || scanStatus.state == .timedOut ? Color.orange : Color.secondary)
+                    .accessibilityIdentifier("reconciliation-scan-status-\(folder.folderId)")
+            } else if folder.coverage.activeScanId != nil {
+                Text("Ein Scan läuft bereits. Beim Aktualisieren wird dieser Lauf abgefragt.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            let hasPendingScan = scanStatus.map { !$0.isTerminal } ?? (folder.coverage.activeScanId != nil)
+            Button(hasPendingScan ? "Scanstatus aktualisieren" : "Jetzt vollständig prüfen", action: refresh)
+                .font(.caption).disabled(!folder.isAvailable || disabled)
             Button("Daten dieses Ordners löschen", role: .destructive, action: deleteData).font(.caption).disabled(disabled)
         }
         .swipeActions { Button("Entfernen", role: .destructive, action: remove) }

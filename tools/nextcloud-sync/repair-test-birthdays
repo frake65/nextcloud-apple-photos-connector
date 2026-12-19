@@ -1,0 +1,51 @@
+#!/usr/bin/env python3
+"""Correct only journal-proven birthday URI relinks from early test listener side effects."""
+import importlib.machinery
+import importlib.util
+import json
+from pathlib import Path
+import sys
+import uuid
+ROOT = Path(__file__).resolve().parent
+sys.path.insert(0, str(ROOT))
+import engine
+loader = importlib.machinery.SourceFileLoader('sync', str(ROOT / 'nextcloud-sync'))
+spec = importlib.util.spec_from_loader(loader.name, loader)
+sync = importlib.util.module_from_spec(spec)
+loader.exec_module(sync)
+config = json.loads((ROOT / 'config.json').read_text())
+target = sync.worker(config['target'], {'action': 'snapshot', 'include_data': False, 'include_generated': True, 'journal_test_origins': True})
+generated = sync.worker(config['target'], {'action': 'snapshot', 'test_uris': ['contact_birthdays'], 'include_generated': True})
+ops = []
+for c in generated['collections']['calendars']:
+    for o in c['objects']:
+        origins = [r for r in target['test_origins'] if r['source_identity'] == config['source_identity']
+                   and o['uri'].startswith(r['target_uri'] + '-')]
+        if not origins:
+            continue
+        if len(origins) != 1:
+            raise engine.SyncError('Ambiguous test origin')
+        origin = origins[0]
+        mapping = next(m for m in config['mappings'] if m['kind'] == 'addressbooks' and m['source_id'] == origin['source_id']
+                       and m['source_uri'] == origin['source_uri'] and m['reviewed'])
+        book = next(b for b in target['collections']['addressbooks'] if b['id'] == mapping['target_id'] and b['uri'] == mapping['target_uri'])
+        destinations = [book['uri'] + '-' + card['uri'] + suffix + '.ics'
+                        for card in book['objects'] for suffix in ['', '-death', '-anniversary']
+                        if card['uids'][0] + suffix == o['uids'][0]]
+        if len(destinations) != 1:
+            raise engine.SyncError('Ambiguous original contact identity')
+        ops.append({'kind': 'calendars', 'target_id': c['id'], 'collection_uri': c['uri'], 'op': 'relink_test_birthday',
+                    'from_uri': o['uri'], 'to_uri': destinations[0], 'hash': o['hash'],
+                    'source_identity': config['source_identity'], 'source_id': origin['source_id'],
+                    'original_book_id': book['id'], 'original_book_uri': book['uri']})
+plan = {'operations': ops, 'preconditions': [{'kind': 'calendars', 'id': c['id'], 'fingerprint': engine.fingerprint(c)}
+                                           for c in generated['collections']['calendars']]}
+sync.save_private(ROOT / 'reports' / ('birthday-test-link-repair.json' if ops else 'birthday-test-link-check.json'), plan)
+if ops:
+    receipt = sync.worker(config['target'], {'action': 'apply', 'target_identity': target['identity'],
+                         'target_api_fingerprint': target['api_fingerprint'], 'run_id': uuid.uuid4().hex,
+                         'repair_generated_links': True, **plan})
+    sync.save_private(ROOT / 'reports' / 'birthday-test-link-repair.json', dict(plan, receipt=receipt))
+    print('Restored original addressbook links for generated birthdays:', receipt['writes'])
+else:
+    print('No journal-proven test birthday links remain.')

@@ -26,13 +26,14 @@ public struct NextcloudLoginFlowService: Sendable {
     public let transport: any DAVTransport
     public let pollInterval: Duration
     public let timeout: Duration
+    private let diagnosticSink: @Sendable (String) -> Void
 
-    public init(transport: any DAVTransport = NetworkTransport(), pollInterval: Duration = .seconds(1), timeout: Duration = .seconds(1200)) {
-        self.transport = transport; self.pollInterval = pollInterval; self.timeout = timeout
+    public init(transport: any DAVTransport = NetworkTransport(), pollInterval: Duration = .seconds(1), timeout: Duration = .seconds(1200), diagnosticSink: @escaping @Sendable (String) -> Void = { print("APC LOGIN \($0)") }) {
+        self.transport = transport; self.pollInterval = pollInterval; self.timeout = timeout; self.diagnosticSink = diagnosticSink
     }
 
     private func diagnostic(_ event: String) {
-        print("APC LOGIN \(event)")
+        diagnosticSink(event)
     }
 
     private func seconds(_ interval: TimeInterval) -> String { String(format: "%.3f", interval) }
@@ -45,9 +46,9 @@ public struct NextcloudLoginFlowService: Sendable {
         }
         if let error = error as? UploadError {
             if case let .http(status) = error { return "type=UploadError.http status=\(status)" }
-            return "type=UploadError case=\(error)"
+            return "type=UploadError case=\(String(reflecting: type(of: error)))"
         }
-        if let error = error as? DecodingError { return "type=DecodingError case=\(error)" }
+        if error is DecodingError { return "type=DecodingError" }
         let nsError = error as NSError
         let underlying = nsError.userInfo[NSUnderlyingErrorKey] as? NSError
         let underlyingDescription = underlying.map { "\($0.domain):\($0.code)" } ?? "none"
@@ -55,6 +56,7 @@ public struct NextcloudLoginFlowService: Sendable {
     }
 
     public func initiate(server: String) async throws -> LoginFlowStartResponse {
+        diagnostic("flow_started")
         diagnostic("loginFlow.request.start host=\(URL(string: server)?.host ?? "invalid")")
         guard let base = normalizedServer(server) else { diagnostic("login.failure phase=loginFlow.request error=invalidServer"); throw LoginFlowError.invalidServer }
         var request = URLRequest(url: base.appendingPathComponent("index.php/login/v2"))
@@ -62,12 +64,11 @@ public struct NextcloudLoginFlowService: Sendable {
         do {
             let response = try await transport.send(request, file: nil)
             diagnostic("loginFlow.request.response status=\(response.status)")
-            guard (200..<300).contains(response.status), let value = try? JSONDecoder().decode(LoginFlowStartResponse.self, from: response.data) else {
-                throw LoginFlowError.http(response.status)
-            }
+            guard (200..<300).contains(response.status) else { throw LoginFlowError.http(response.status) }
+            guard let value = try? JSONDecoder().decode(LoginFlowStartResponse.self, from: response.data) else { throw LoginFlowError.invalidResponse }
             guard !value.poll.token.isEmpty, Self.isSecure(value.login), Self.isSecure(value.poll.endpoint) else { throw LoginFlowError.invalidReturnedURL }
             return value
-        } catch let error as LoginFlowError { diagnostic("login.failure phase=loginFlow.request error=\(error)"); throw error } catch { diagnostic("login.failure phase=loginFlow.request error=network"); throw LoginFlowError.network }
+        } catch let error as LoginFlowError { diagnostic("login.failure phase=loginFlow.request error=\(Self.safeLabel(error))"); throw error } catch { diagnostic("login.failure phase=loginFlow.request error=network"); throw LoginFlowError.network }
     }
 
     public func poll(_ start: LoginFlowStartResponse) async throws -> LoginFlowCredentials {
@@ -83,32 +84,42 @@ public struct NextcloudLoginFlowService: Sendable {
             request.httpBody = "token=\(Self.formEncode(start.poll.token))".data(using: .utf8)
             let requestStarted = Date()
             let pollHost = start.poll.endpoint.host ?? "unknown"
-            diagnostic("poll.request.start method=POST host=\(pollHost) path=\(start.poll.endpoint.path) contentType=application/x-www-form-urlencoded tokenPresent=true requestTimeout=\(request.timeoutInterval) sessionRequestTimeout=20 sessionResourceTimeout=30 deadline=\(timeout)")
+            request.timeoutInterval = 20
+            diagnostic("poll.request.start method=POST host=\(pollHost) contentType=application/x-www-form-urlencoded tokenPresent=true requestTimeout=\(request.timeoutInterval) deadline=\(timeout)")
             do {
                 let response = try await transport.send(request, file: nil)
+                try Task.checkCancellation()
                 let duration = Date().timeIntervalSince(requestStarted)
-                if response.status == 404 { diagnostic("poll.pending status=404 requestDuration=\(seconds(duration)) totalDuration=\(seconds(Date().timeIntervalSince(pollingStarted)))"); try await Task.sleep(for: pollInterval); continue }
+                if response.status == 404 { diagnostic("poll_pending status=404 requestDuration=\(seconds(duration)) totalDuration=\(seconds(Date().timeIntervalSince(pollingStarted)))"); try await Task.sleep(for: pollInterval); continue }
                 guard (200..<300).contains(response.status) else { throw LoginFlowError.http(response.status) }
                 consecutiveConnectionLosses = 0
                 let credentials: LoginFlowCredentials
                 do { credentials = try JSONDecoder().decode(LoginFlowCredentials.self, from: response.data) }
                 catch { diagnostic("poll.decode.failure \(diagnosticError(error)) requestDuration=\(seconds(duration))"); throw LoginFlowError.invalidResponse }
                 guard !credentials.loginName.isEmpty, !credentials.appPassword.isEmpty, Self.isSecure(credentials.server) else { throw LoginFlowError.invalidResponse }
-                diagnostic("poll.success status=\(response.status) requestDuration=\(seconds(duration)) totalDuration=\(seconds(Date().timeIntervalSince(pollingStarted)))")
+                diagnostic("credentials_received status=\(response.status) requestDuration=\(seconds(duration)) totalDuration=\(seconds(Date().timeIntervalSince(pollingStarted)))")
                 return credentials
             } catch is CancellationError { diagnostic("login.failure phase=poll error=CancellationError requestDuration=\(seconds(Date().timeIntervalSince(requestStarted)))"); throw LoginFlowError.cancelled }
             catch UploadError.http(404) {
                 // NetworkTransport throws for HTTP errors; 404 means pending in Login Flow v2.
-                diagnostic("poll.pending status=404 requestDuration=\(seconds(Date().timeIntervalSince(requestStarted))) totalDuration=\(seconds(Date().timeIntervalSince(pollingStarted)))")
+                diagnostic("poll_pending status=404 requestDuration=\(seconds(Date().timeIntervalSince(requestStarted))) totalDuration=\(seconds(Date().timeIntervalSince(pollingStarted)))")
                 try await Task.sleep(for: pollInterval)
                 continue
             }
             catch let error as LoginFlowError { diagnostic("login.failure phase=poll error=\(error) requestDuration=\(seconds(Date().timeIntervalSince(requestStarted))) totalDuration=\(seconds(Date().timeIntervalSince(pollingStarted)))"); throw error }
-            catch UploadError.http(let status) { diagnostic("login.failure phase=poll \(diagnosticError(UploadError.http(status))) requestDuration=\(seconds(Date().timeIntervalSince(requestStarted))) totalDuration=\(seconds(Date().timeIntervalSince(pollingStarted)))"); throw LoginFlowError.network }
-            catch let error as URLError where error.code == .networkConnectionLost {
+            catch UploadError.http(let status) where Self.isRetryableHTTPStatus(status) {
                 consecutiveConnectionLosses += 1
-                let delay = min(0.5 * pow(2.0, Double(consecutiveConnectionLosses - 1)), 5.0)
-                diagnostic("poll.retry reason=networkConnectionLost consecutive=\(consecutiveConnectionLosses) delay=\(seconds(delay)) requestDuration=\(seconds(Date().timeIntervalSince(requestStarted))) totalDuration=\(seconds(Date().timeIntervalSince(pollingStarted)))")
+                let delay = Self.retryDelay(consecutiveConnectionLosses)
+                diagnostic("poll_retry reason=http status=\(status) consecutive=\(consecutiveConnectionLosses) delay=\(seconds(delay)) totalDuration=\(seconds(Date().timeIntervalSince(pollingStarted)))")
+                do { try await Task.sleep(for: .milliseconds(Int(delay * 1000))) }
+                catch is CancellationError { throw LoginFlowError.cancelled }
+                continue
+            }
+            catch UploadError.http(let status) { diagnostic("login.failure phase=poll type=UploadError.http status=\(status) requestDuration=\(seconds(Date().timeIntervalSince(requestStarted))) totalDuration=\(seconds(Date().timeIntervalSince(pollingStarted)))"); throw LoginFlowError.network }
+            catch let error as URLError where Self.isRetryableNetworkError(error.code) {
+                consecutiveConnectionLosses += 1
+                let delay = Self.retryDelay(consecutiveConnectionLosses)
+                diagnostic("poll_retry reason=transientNetwork code=\(error.code.rawValue) consecutive=\(consecutiveConnectionLosses) delay=\(seconds(delay)) requestDuration=\(seconds(Date().timeIntervalSince(requestStarted))) totalDuration=\(seconds(Date().timeIntervalSince(pollingStarted)))")
                 do { try await Task.sleep(for: .milliseconds(Int(delay * 1000))) }
                 catch is CancellationError { throw LoginFlowError.cancelled }
                 continue
@@ -117,6 +128,25 @@ public struct NextcloudLoginFlowService: Sendable {
         }
         diagnostic("login.failure phase=poll error=timeout")
         throw LoginFlowError.timeout
+    }
+
+    private static func safeLabel(_ error: LoginFlowError) -> String {
+        switch error {
+        case .invalidServer: "invalidServer"
+        case .invalidResponse: "invalidResponse"
+        case .invalidReturnedURL: "invalidReturnedURL"
+        case .timeout: "timeout"
+        case .cancelled: "cancelled"
+        case .http(let status): "http status=\(status)"
+        case .network: "network"
+        }
+    }
+
+    private static func isRetryableHTTPStatus(_ status: Int) -> Bool { status == 408 || status == 429 || (500...599).contains(status) }
+    private static func retryDelay(_ attempt: Int) -> Double { min(0.5 * pow(2.0, Double(attempt - 1)), 5.0) }
+    private static func isRetryableNetworkError(_ code: URLError.Code) -> Bool {
+        [.timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .notConnectedToInternet,
+         .networkConnectionLost, .resourceUnavailable].contains(code)
     }
 
     private func normalizedServer(_ value: String) -> URL? {

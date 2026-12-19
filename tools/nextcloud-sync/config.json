@@ -1,0 +1,131 @@
+{
+  "source": {
+    "ssh_host": "root@192.168.0.5",
+    "ssh_port": 22,
+    "container": "nextcloud-aio-nextcloud",
+    "user": "Frank",
+    "ssh_identity_file": "~/.ssh/id_photos_connector",
+    "nextcloud_root": "/var/www/html"
+  },
+  "target": {
+    "ssh_host": "root@192.168.3.3",
+    "ssh_port": 22,
+    "container": "nextcloud-aio-nextcloud",
+    "user": "Frank",
+    "ssh_identity_file": "~/.ssh/id_photos_connector",
+    "nextcloud_root": "/var/www/html"
+  },
+  "source_identity": "daa28c52afc4be8a8109c6a2de780a902862cd34c86b435e29e26bc64b96117e",
+  "target_identity": "77e45bc7ff74443aefe40add8c549c6f8a018603dc827c7836881212d9b6b72e",
+  "mappings": [
+    {
+      "kind": "calendars",
+      "source_id": "14",
+      "source_uri": "aufgaben",
+      "target_id": "14",
+      "target_uri": "aufgaben",
+      "reviewed": true
+    },
+    {
+      "kind": "calendars",
+      "source_id": "20",
+      "source_uri": "F7D4E931-1EDD-4D96-A644-0D64C7C3529D",
+      "target_id": "56",
+      "target_uri": "ncsync-daa28c52afc4-calendar-20",
+      "reviewed": true,
+      "previous_target_id": "13",
+      "previous_target_uri": "F7D4E931-1EDD-4D96-A644-0D64C7C3529D",
+      "replacement_reason": "User intentionally trashed previous target; leave it in trash"
+    },
+    {
+      "kind": "calendars",
+      "source_id": "5",
+      "source_uri": "migrated-contact_birthdays",
+      "target_id": "57",
+      "target_uri": "ncsync-daa28c52afc4-calendar-5",
+      "reviewed": true,
+      "previous_target_id": "15",
+      "previous_target_uri": "migrated-contact_birthdays",
+      "replacement_reason": "User intentionally trashed previous target; leave it in trash"
+    },
+    {
+      "kind": "calendars",
+      "source_id": "6",
+      "source_uri": "migrated-putzplan",
+      "target_id": "58",
+      "target_uri": "ncsync-daa28c52afc4-calendar-6",
+      "reviewed": true,
+      "previous_target_id": "21",
+      "previous_target_uri": "migrated-putzplan",
+      "replacement_reason": "User intentionally trashed previous target; leave it in trash"
+    },
+    {
+      "kind": "calendars",
+      "source_id": "7",
+      "source_uri": "migrated-frank",
+      "target_id": "59",
+      "target_uri": "ncsync-daa28c52afc4-calendar-7",
+      "reviewed": true,
+      "previous_target_id": "16",
+      "previous_target_uri": "migrated-frank",
+      "replacement_reason": "User intentionally trashed previous target; leave it in trash"
+    },
+    {
+      "kind": "calendars",
+      "source_id": "8",
+      "source_uri": "migrated-moni-und-frank-1",
+      "target_id": "60",
+      "target_uri": "ncsync-daa28c52afc4-calendar-8",
+      "reviewed": true,
+      "previous_target_id": "19",
+      "previous_target_uri": "migrated-moni-und-frank-1",
+      "replacement_reason": "User intentionally trashed previous target; leave it in trash"
+    },
+    {
+      "kind": "calendars",
+      "source_id": "9",
+      "source_uri": "migrated-moni-2_shared_by_Moni",
+      "target_id": "61",
+      "target_uri": "ncsync-daa28c52afc4-calendar-9",
+      "reviewed": true,
+      "previous_target_id": "17",
+      "previous_target_uri": "migrated-moni-2_shared_by_Moni",
+      "replacement_reason": "User intentionally trashed previous target; leave it in trash"
+    },
+    {
+      "kind": "addressbooks",
+      "source_id": "3",
+      "source_uri": "contacts",
+      "target_id": "3",
+      "target_uri": "contacts",
+      "reviewed": true
+    },
+    {
+      "kind": "addressbooks",
+      "source_id": "4",
+      "source_uri": "migrated-kontakte",
+      "target_id": "12",
+      "target_uri": "migrated-kontakte",
+      "reviewed": true
+    }
+  ],
+  "production_approved": true,
+  "delete_objects": false,
+  "delete_collections": false,
+  "validated_source_api_fingerprint": "11290c0192c0a703c3baf8f975adc4b0647590d2153bdc29838e21d88589ff52",
+  "validated_source_version": [
+    35,
+    0,
+    3,
+    0
+  ],
+  "validated_target_api_fingerprint": "11290c0192c0a703c3baf8f975adc4b0647590d2153bdc29838e21d88589ff52",
+  "validated_target_version": [
+    35,
+    0,
+    3,
+    0
+  ],
+  "qualification_report": "self-test-a803acc01b1843419f0a89a11282613b.json",
+  "full_dataset_qualification_report": "benchmark-21f8c4d53c1f4f149ade03ca5ea2c5ab.json"
+}

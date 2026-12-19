@@ -1,5 +1,12 @@
 import Foundation
 import CryptoKit
+import Darwin
+
+public enum ContentIdentityError: Error, Sendable, Equatable {
+    case notRegularFile
+    case fileChangedDuringRead
+    case byteCountMismatch
+}
 
 public struct ContentIdentity: Codable, Sendable, Equatable {
     public enum ReadDiagnosticEvent: Sendable {
@@ -11,34 +18,63 @@ public struct ContentIdentity: Codable, Sendable, Equatable {
     public let bytes: Int64
     public let sha256: String
 
-    /// Bounded memory even for large original videos; counts the actual hashed bytes.
+    /// Hashes the immutable staging payload in bounded blocks. The same open file is
+    /// checked before and after reading, and the path must still name that file.
+    /// This prevents a fingerprint from describing bytes that changed while hashing.
     public static func read(_ url: URL) throws -> Self {
-        let handle = try FileHandle(forReadingFrom: url)
-        defer { try? handle.close() }
-        var hash = SHA256()
-        var bytes: Int64 = 0
-        while try autoreleasepool(invoking: { () throws -> Bool in
-            guard let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty else { return false }
-            try Task.checkCancellation()
-            hash.update(data: chunk)
-            bytes += Int64(chunk.count)
-            return true
-        }) {}
-        return Self(bytes: bytes, sha256: hash.finalize().map { String(format: "%02x", $0) }.joined())
+        try read(url, chunkSize: 1_048_576, cancellationCheck: { try Task.checkCancellation() }, diagnostics: nil)
+    }
+
+    static func read(_ url: URL, chunkSize: Int, cancellationCheck: () throws -> Void) throws -> Self {
+        try read(url, chunkSize: chunkSize, cancellationCheck: cancellationCheck, diagnostics: nil)
     }
 
     #if DEBUG
     public static func read(_ url: URL, diagnostics: (@Sendable (ReadDiagnosticEvent) -> Void)?) throws -> Self {
         diagnostics?(.begin)
         defer { diagnostics?(.end) }
+        return try read(url, chunkSize: 1_048_576, cancellationCheck: { try Task.checkCancellation() }, diagnostics: diagnostics)
+    }
+    #endif
+
+    private struct FileSnapshot: Equatable {
+        let device: UInt64
+        let inode: UInt64
+        let size: Int64
+        let modifiedSeconds: Int64
+        let modifiedNanoseconds: Int64
+        let changedSeconds: Int64
+        let changedNanoseconds: Int64
+
+        init(_ value: stat) throws {
+            guard (value.st_mode & mode_t(S_IFMT)) == mode_t(S_IFREG) else { throw ContentIdentityError.notRegularFile }
+            device = UInt64(value.st_dev)
+            inode = UInt64(value.st_ino)
+            size = Int64(value.st_size)
+            modifiedSeconds = Int64(value.st_mtimespec.tv_sec)
+            modifiedNanoseconds = Int64(value.st_mtimespec.tv_nsec)
+            changedSeconds = Int64(value.st_ctimespec.tv_sec)
+            changedNanoseconds = Int64(value.st_ctimespec.tv_nsec)
+        }
+    }
+
+    private static func read(_ url: URL, chunkSize: Int, cancellationCheck: () throws -> Void,
+                             diagnostics: (@Sendable (ReadDiagnosticEvent) -> Void)?) throws -> Self {
+        guard chunkSize > 0 else { throw ContentIdentityError.byteCountMismatch }
+        var pathInfo = stat()
+        guard lstat(url.path, &pathInfo) == 0 else { throw CocoaError(.fileReadNoSuchFile) }
+        let pathBefore = try FileSnapshot(pathInfo)
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
+        let descriptorBefore = try descriptorSnapshot(handle.fileDescriptor)
+        guard pathBefore == descriptorBefore else { throw ContentIdentityError.fileChangedDuringRead }
+
         var hash = SHA256()
         var bytes: Int64 = 0
         var nextProgress = Int64(64 * 1024 * 1024)
         while try autoreleasepool(invoking: { () throws -> Bool in
-            guard let chunk = try handle.read(upToCount: 1_048_576), !chunk.isEmpty else { return false }
-            try Task.checkCancellation()
+            try cancellationCheck()
+            guard let chunk = try handle.read(upToCount: chunkSize), !chunk.isEmpty else { return false }
             hash.update(data: chunk)
             bytes += Int64(chunk.count)
             if bytes >= nextProgress {
@@ -47,7 +83,36 @@ public struct ContentIdentity: Codable, Sendable, Equatable {
             }
             return true
         }) {}
+
+        try cancellationCheck()
+        let descriptorAfter = try descriptorSnapshot(handle.fileDescriptor)
+        var finalPathInfo = stat()
+        guard lstat(url.path, &finalPathInfo) == 0 else { throw ContentIdentityError.fileChangedDuringRead }
+        let pathAfter = try FileSnapshot(finalPathInfo)
+        guard descriptorBefore == descriptorAfter, descriptorBefore == pathAfter else {
+            throw ContentIdentityError.fileChangedDuringRead
+        }
+        guard bytes == descriptorBefore.size else { throw ContentIdentityError.byteCountMismatch }
         return Self(bytes: bytes, sha256: hash.finalize().map { String(format: "%02x", $0) }.joined())
+    }
+
+    private static func descriptorSnapshot(_ descriptor: Int32) throws -> FileSnapshot {
+        var value = stat()
+        guard fstat(descriptor, &value) == 0 else { throw CocoaError(.fileReadUnknown) }
+        return try FileSnapshot(value)
+    }
+}
+
+/// Shared entry point for iOS PhotoKit staging files and macOS local-file staging.
+public enum ContentFingerprintService {
+    public static func hashImmutableStagingFile(at url: URL) throws -> ContentIdentity {
+        try ContentIdentity.read(url)
+    }
+
+    #if DEBUG
+    public static func hashImmutableStagingFile(at url: URL,
+        diagnostics: (@Sendable (ContentIdentity.ReadDiagnosticEvent) -> Void)?) throws -> ContentIdentity {
+        try ContentIdentity.read(url, diagnostics: diagnostics)
     }
     #endif
 }

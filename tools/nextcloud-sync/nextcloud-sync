@@ -1,0 +1,320 @@
+#!/usr/bin/env python3
+"""Bulk Nextcloud backup orchestration with explicit mappings and dry-run default."""
+import argparse
+import datetime
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+import time
+
+ROOT = Path(__file__).resolve().parent
+
+
+def remote_command(endpoint):
+    host = endpoint['ssh_host']
+    if not re.fullmatch(r'[A-Za-z0-9_.@:-]+', host) or host.startswith('-'):
+        raise ValueError('Invalid SSH host or alias')
+    port = int(endpoint.get('ssh_port', 22))
+    if not 1 <= port <= 65535:
+        raise ValueError('Invalid SSH port')
+    command = shlex.join(['docker', 'exec', '-i', '--user', 'www-data',
+                          '--env', 'NCSYNC_USER=' + endpoint['user'],
+                          '--env', 'NCSYNC_NEXTCLOUD_ROOT=' + endpoint.get('nextcloud_root', '/var/www/html'),
+                          endpoint.get('container', 'nextcloud-aio-nextcloud'), 'php'])
+    identity = endpoint.get('ssh_identity_file')
+    identity_args = ['-i', str(Path(identity).expanduser()), '-o', 'IdentitiesOnly=yes'] if identity else []
+    return ['ssh'] + identity_args + ['-T', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes',
+            '-o', 'ConnectTimeout=10', '-p', str(port), host, command]
+
+
+def probe(endpoint):
+    started = time.monotonic()
+    try:
+        completed = subprocess.run(remote_command(endpoint), input=(ROOT / 'inventory.php').read_bytes(),
+                                   capture_output=True, timeout=180)
+        if completed.returncode:
+            # stderr is deliberately not persisted: remote diagnostics may contain private data.
+            return {'ok': False, 'exit_code': completed.returncode,
+                    'error': 'SSH/container probe failed; check SSH access, host trust and Docker permissions',
+                    'seconds': round(time.monotonic() - started, 3)}
+        data = json.loads(completed.stdout)
+        if not isinstance(data, dict) or data.get('format') != 1:
+            raise ValueError('Unsupported inventory format')
+        ok = (not data.get('errors') and data.get('user_exists') is True
+              and data.get('maintenance') is False and data.get('occ_exit_code') == 0
+              and all(data.get('schema', {}).get(t) for t in
+                      ['calendars', 'calendarobjects', 'addressbooks', 'cards']))
+        return {'ok': ok, 'data': data, 'seconds': round(time.monotonic() - started, 3)}
+    except subprocess.TimeoutExpired:
+        return {'ok': False, 'error': 'Probe timed out'}
+    except (ValueError, OSError, KeyError):
+        return {'ok': False, 'error': 'Invalid endpoint configuration, probe response or local SSH setup'}
+
+
+def save_private(path, data):
+    path = Path(path)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    fd, temporary = tempfile.mkstemp(prefix='.inventory-', dir=path.parent)
+    try:
+        with os.fdopen(fd, 'w') as handle:
+            json.dump(data, handle, indent=2, ensure_ascii=False)
+            handle.write('\n')
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def diagnostic(data):
+    message = data.decode('utf-8', errors='replace').strip()
+    for marker, explanation in [('Allowed memory size', 'Remote PHP memory limit exceeded'),
+                                ('Permission denied', 'SSH authentication failed'),
+                                ('Host key verification failed', 'SSH host key verification failed'),
+                                ('Connection refused', 'SSH connection refused'),
+                                ('Could not resolve hostname', 'SSH hostname could not be resolved')]:
+        if marker in message:
+            return explanation
+    if re.fullmatch(r'Worker failed: [A-Za-z0-9_\\ ]{1,160}', message):
+        return message
+    return __import__('hashlib').sha256(data).hexdigest()[:12]
+
+
+def worker(endpoint, request):
+    import base64
+    import engine
+    request = dict(request, user=endpoint['user'])
+    command = remote_command(endpoint)
+    code = (ROOT / 'worker.php').read_text().removeprefix('<?php')
+    program = "eval(base64_decode('" + base64.b64encode(code.encode()).decode() + "'));"
+    command[-1] = shlex.join(['docker', 'exec', '-i', '--user', 'www-data',
+                             '--env', 'NCSYNC_NEXTCLOUD_ROOT=' + endpoint.get('nextcloud_root', '/var/www/html'),
+                             endpoint.get('container', 'nextcloud-aio-nextcloud'),
+                             'timeout', '570', 'php', '-d', 'memory_limit=256M', '-r', program])
+    started = time.monotonic()
+    # Spool SSH output to disk rather than retaining unbounded subprocess buffers.
+    with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
+        result = subprocess.run(command, input=json.dumps(request).encode(), stdout=out, stderr=err, timeout=600)
+        out.seek(0); err.seek(0)
+        if result.returncode == 124:
+            raise subprocess.TimeoutExpired('remote worker', 570)
+        if result.returncode:
+            # The worker emits only exception class / controlled diagnostics; do not print server stderr.
+            raise engine.SyncError('Remote worker failed (exit %s); private diagnostic code: %s' %
+                                   (result.returncode, diagnostic(err.read())))
+        rows = []
+        size = 0
+        for line in out:
+            size += len(line)
+            if size > 64 * 1024 * 1024:
+                raise engine.SyncError('Snapshot exceeds 64 MiB safety limit; partition before proceeding')
+            rows.append(json.loads(line))
+    elapsed = round(time.monotonic() - started, 3)
+    if request['action'] in ['snapshot', 'preimage']:
+        snapshot = engine.snapshot_rows(rows)
+        snapshot['seconds'] = elapsed
+        snapshot['wire_bytes'] = size
+        return snapshot
+    if len(rows) != 1 or rows[0].get('type') != 'applied':
+        raise engine.SyncError('Missing apply receipt; inspect fresh target snapshot before retry')
+    receipt = dict(rows[0], seconds=elapsed)
+    if receipt.get('created') == []:
+        receipt['created'] = {}
+    return receipt
+
+
+def run_sync(args, config):
+    import engine
+    import uuid
+    if args.command == 'status':
+        summary = {'production_approved': config.get('production_approved', False),
+                   'delete_objects': config.get('delete_objects', False),
+                   'delete_collections': config.get('delete_collections', False),
+                   'reviewed_mappings': sum(bool(m.get('reviewed')) for m in config.get('mappings', [])),
+                   'report_path': str(args.report.resolve())}
+        if args.report.exists():
+            latest = json.loads(args.report.read_text())
+            summary['last_mode'] = latest.get('mode')
+            summary['last_complete'] = latest.get('complete', False)
+            summary['last_planned_operations'] = len(latest.get('operations', []))
+            summary['last_verification_ok'] = latest.get('verification', {}).get('ok')
+        print(json.dumps(summary, indent=2))
+        return 0
+    started = time.monotonic()
+    source = worker(config['source'], {'action': 'snapshot'})
+    target = worker(config['target'], {'action': 'snapshot', 'include_data': False})
+    for m in config.get('mappings', []):
+        if m.get('target_id') is None and m.get('reviewed'):
+            candidates = {r['target_id'] for r in target.get('managed_mappings', [])
+                          if r.get('source_identity') == source['identity'] and r['kind'] == m['kind']
+                          and r['source_id'] == m['source_id'] and r['source_uri'] == m['source_uri']
+                          and r['target_uri'] == m['target_uri']}
+            if len(candidates) > 1:
+                raise engine.SyncError('Conflicting authoritative target receipts; manual review required')
+            if candidates:
+                m['target_id'] = candidates.pop()
+    if args.command == 'mapping':
+        proposal = engine.candidate_mapping(source, target)
+        save_private(args.report, proposal)
+        print('Unreviewed mapping proposal: ' + str(args.report.resolve()))
+        return 0
+    scope = 'all' if args.command == 'verify' else args.command
+    plan = engine.build_plan(source, target, config, scope, allow_unreviewed=not args.apply)
+    result = {'complete': False, 'mode': 'apply' if args.apply else 'dry-run',
+              'source_seconds': source['seconds'], 'target_seconds': target['seconds'],
+              'source_wire_bytes': source['wire_bytes'], 'target_wire_bytes': target['wire_bytes'],
+              'operations': [{k: v for k, v in op.items() if k != 'data'} for op in plan['operations']],
+              'differences': plan['differences'], 'mapping_review_required': plan['mapping_review_required'], 'mappings': plan['mappings']}
+    # Save reviewable plan before any approval check or mutation.
+    save_private(args.report, result)
+    if args.command == 'verify':
+        result['verification'] = engine.compare(source, target, config)
+        result['complete'] = True
+        save_private(args.report, result)
+        print('Verification: ' + ('complete' if result['verification']['ok'] else 'differences remain'))
+        return 0 if result['verification']['ok'] else 50
+    if args.apply:
+        if not config.get('production_approved', False):
+            raise engine.SyncError('Production approval disabled. Review saved dry-run and obtain explicit user release first.')
+        if (config.get('validated_source_api_fingerprint') != source['api_fingerprint']
+                or config.get('validated_target_api_fingerprint') != target['api_fingerprint']
+                or config.get('validated_source_version') != source['version']
+                or config.get('validated_target_version') != target['version']):
+            raise engine.SyncError('Installed backend code lacks a matching successful regression qualification')
+        groups = {}
+        for operation in plan['operations']:
+            groups.setdefault((operation['kind'], operation['collection_uri']), []).append(operation)
+        result['receipts'] = []
+        for (kind, uri), operations in groups.items():
+            ids = {o.get('target_id') for o in operations}
+            conditions = [p for p in plan['preconditions'] if p['kind'] == kind and p['id'] in ids]
+            request = {'action': 'apply', 'target_identity': target['identity'],
+                       'target_api_fingerprint': target['api_fingerprint'], 'run_id': uuid.uuid4().hex,
+                       'source_identity': source['identity'], 'bindings': config['mappings'],
+                       'delete_objects': config.get('delete_objects', False),
+                       'delete_collections': config.get('delete_collections', False),
+                       'operations': operations, 'preconditions': conditions}
+            # Persist batch identity before dispatch; SSH loss can otherwise obscure the run id.
+            result['pending_run_id'] = request['run_id']
+            save_private(args.report, result)
+            receipt = worker(config['target'], request)
+            result['receipts'].append(receipt)
+            result.pop('pending_run_id', None)
+            save_private(args.report, result)
+            for m in config['mappings']:
+                key = m['kind'] + ':' + m['target_uri']
+                if key in receipt['created']:
+                    m['target_id'] = receipt['created'][key]
+            save_private(args.config, config)
+        save_private(args.config, config)
+        verified = worker(config['target'], {'action': 'snapshot', 'include_data': False})
+        result['verification'] = engine.compare(source, verified, config, scope)
+        result['total_seconds'] = round(time.monotonic() - started, 3)
+        result['complete'] = True
+        save_private(args.report, result)
+        print('Writes: ' + str(len(plan['operations'])) + '; verification: ' +
+              ('complete' if result['verification']['ok'] else 'differences remain'))
+        return 0 if result['verification']['ok'] else 50
+    result['verification_before'] = engine.compare(source, target, config, scope)
+    result['complete'] = True
+    result['total_seconds'] = round(time.monotonic() - started, 3)
+    save_private(args.report, result)
+    print('Dry-run: %s planned writes; no target changes. Report: %s' %
+          (len(plan['operations']), args.report.resolve()))
+    return 0
+
+
+def run_restore(args, config):
+    import engine
+    import uuid
+    if not args.run_id or not re.fullmatch('[a-f0-9]{32}', args.run_id):
+        raise engine.SyncError('restore requires --run-id with a 32-character receipt identifier')
+    preimage = worker(config['target'], {'action': 'preimage', 'run_id': args.run_id})
+    target = worker(config['target'], {'action': 'snapshot', 'include_data': False})
+    if preimage['restore_target_identity'] != target['identity']:
+        raise engine.SyncError('Preimage belongs to another target')
+    settings = {'source_identity': preimage['identity'], 'target_identity': target['identity'],
+                'delete_objects': config.get('delete_objects', False), 'mappings': []}
+    for kind, cs in preimage['collections'].items():
+        for c in cs:
+            existing = next((t for t in target['collections'][kind] if t['id'] == c['id'] and t['uri'] == c['uri']), None)
+            if not existing:
+                raise engine.SyncError('Restore of a deleted/recreated collection needs manual identity review; no automatic adoption')
+            settings['mappings'].append({'kind': kind, 'source_id': c['id'], 'source_uri': c['uri'],
+                                        'target_id': c['id'], 'target_uri': c['uri'], 'reviewed': True})
+    plan = engine.build_plan(preimage, target, settings)
+    result = {'mode': 'restore-apply' if args.apply else 'restore-dry-run', 'preimage_run_id': args.run_id,
+              'operations': [{k: v for k, v in o.items() if k != 'data'} for o in plan['operations']],
+              'differences': plan['differences']}
+    save_private(args.report, result)
+    if args.apply:
+        if not config.get('production_approved') or config.get('validated_target_api_fingerprint') != target['api_fingerprint']:
+            raise engine.SyncError('Restore requires explicit production approval and matching validated backend')
+        if plan['operations']:
+            result['receipt'] = worker(config['target'], {'action': 'apply', 'target_identity': target['identity'],
+                'target_api_fingerprint': target['api_fingerprint'], 'run_id': uuid.uuid4().hex,
+                'delete_objects': config.get('delete_objects', False), 'delete_collections': False,
+                'operations': plan['operations'], 'preconditions': plan['preconditions']})
+        actual = worker(config['target'], {'action': 'snapshot', 'include_data': False})
+        result['verification'] = engine.compare(preimage, actual, settings)
+        save_private(args.report, result)
+        print('Restore writes:', len(plan['operations']))
+        return 0 if result['verification']['ok'] else 50
+    print('Restore dry-run writes:', len(plan['operations']))
+    return 0
+
+
+def main(argv=None):
+    import engine
+    parser = argparse.ArgumentParser(description='Bulk Nextcloud calendar/contact backup; dry-run is default.')
+    parser.add_argument('--config', type=Path, default=ROOT / 'config.json')
+    parser.add_argument('--report', type=Path, default=ROOT / 'reports' / 'run.json')
+    parser.add_argument('--run-id')
+    parser.add_argument('command', choices=['restore', 'inventory', 'mapping', 'status', 'calendars', 'contacts', 'all', 'verify'])
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument('--dry-run', action='store_true')
+    mode.add_argument('--apply', action='store_true')
+    args = parser.parse_args(argv)
+    try:
+        config = json.loads(args.config.read_text())
+        if args.command != 'inventory':
+            if args.command in ['mapping', 'verify', 'status'] and args.apply:
+                parser.error(args.command + ' is read-only')
+            lock_path = args.config.with_suffix(args.config.suffix + '.lock')
+            fd = os.open(lock_path, os.O_CREAT | os.O_WRONLY, 0o600)
+            with os.fdopen(fd, 'w') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    raise engine.SyncError('Another local run is active for this configuration')
+                return run_restore(args, config) if args.command == 'restore' else run_sync(args, config)
+        if args.apply:
+            parser.error('inventory is read-only')
+        report = {'format': 1, 'created_at': datetime.datetime.now(datetime.timezone.utc).isoformat(),
+                  'read_only': True, 'endpoints': {}}
+        for side in ('source', 'target'):
+            report['endpoints'][side] = probe(config[side])
+        save_private(args.report, report)
+    except engine.SyncError as error:
+        print(str(error), file=sys.stderr)
+        return 30
+    except subprocess.TimeoutExpired:
+        print('Remote operation timed out. Re-inventory before retry; inspect target journal.', file=sys.stderr)
+        return 40
+    except (ValueError, KeyError, OSError):
+        print('Configuration, protocol or report storage failed.', file=sys.stderr)
+        return 10
+    for side, result in report['endpoints'].items():
+        print(side + ': ' + ('inventory complete' if result['ok'] else 'inventory blocked/incomplete'))
+    return 0 if all(e['ok'] for e in report['endpoints'].values()) else 20
+
+
+if __name__ == '__main__':
+    sys.exit(main())

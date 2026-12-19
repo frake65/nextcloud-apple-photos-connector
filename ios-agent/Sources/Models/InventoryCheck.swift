@@ -1720,7 +1720,8 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                 let folderCoordinator = WebDAVFolderCoordinator()
                 if let reconciliation {
                     guard reconciliation.isValid else { throw ReconciliationClientError.invalidResponse }
-                    let client = IOSReconciliationClient(connection: connection, transport: importTransport)
+                    let client = IOSReconciliationClient(connection: connection, transport: importTransport,
+                        diagnosticSink: IOSReconciliationDiagnostics.sink())
                     self.setPhase(.scanning)
                     do {
                         try await client.requireCapability()
@@ -1729,7 +1730,7 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                             throw ReconciliationClientError.unavailable
                         }
                         for folderID in reconciliation.folderIDs {
-                            _ = try await client.scan(folderID)
+                            _ = try await client.ensureFreshScan(folderID, folderStatuses: registered)
                         }
                     } catch {
                         IOSImportDiagnostics.log("reconciliation preflight unavailable; individual assets will require a user choice")
@@ -1896,7 +1897,8 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                         requestItems.append(ReconciliationBatchItem(assetID: ticket.assetId, uploadID: ticket.uploadId,
                             bytes: payload.identity.bytes, sha256: payload.identity.sha256))
                     }
-                    let batcher = IOSReconciliationBatcher(client: IOSReconciliationClient(connection: connection, transport: transport),
+                    let batcher = IOSReconciliationBatcher(client: IOSReconciliationClient(connection: connection, transport: transport,
+                        diagnosticSink: IOSReconciliationDiagnostics.sink()),
                         sourceID: sourceID, runID: reply.runId, folderIDs: reconciliation.folderIDs, journal: journal)
                     batchRetry = IOSReconciliationBatchRetry(batcher: batcher, items: requestItems, signature: batchSignature)
                     let batchResults = try await batcher.reconcile(items: requestItems, signature: batchSignature)
@@ -1931,7 +1933,7 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                 let asset = assets[index]
                 let entry = reply.assets[index]
                 guard await self.isCurrentRun(clientRunID) else { throw CancellationError() }
-                if decisionsBatch[index] == .exactMatch { return (index, AssetJobOutcome.reconciled) }
+                if decisionsBatch[index]?.maySkipUpload == true { return (index, AssetJobOutcome.reconciled) }
                 IOSImportDiagnostics.log("upload.queue.dispatch job=\(index + 1) status=waiting-for-slot")
                 await workerLimiter.acquire()
                 IOSImportDiagnostics.log("upload.queue.dispatch job=\(index + 1) status=slot-acquired")
@@ -2020,7 +2022,7 @@ final class IOSForegroundImportCoordinator: ObservableObject {
         IOSImportDiagnostics.memory(phase: "sha256-start", asset: jobID.uuidString, job: index + 1)
         let identity: ContentIdentity
         do {
-            let hashTask = Task.detached { try ContentIdentity.read(staged.url) }
+            let hashTask = Task.detached { try ContentFingerprintService.hashImmutableStagingFile(at: staged.url) }
             identity = try await withTaskCancellationHandler { try await hashTask.value } onCancel: { hashTask.cancel() }
             IOSImportDiagnostics.memory(phase: "sha256-end", asset: jobID.uuidString, job: index + 1)
             IOSImportDiagnostics.finish("asset-job[\(index + 1)] sha256", started: hashPhase, detail: "bytes=\(identity.bytes)")
@@ -2070,7 +2072,7 @@ final class IOSForegroundImportCoordinator: ObservableObject {
             do {
                 let hashTask = Task.detached {
                     #if DEBUG
-                    return try ContentIdentity.read(exported.url) { event in
+                    return try ContentFingerprintService.hashImmutableStagingFile(at: exported.url) { event in
                         switch event {
                         case .begin: IOSImportDiagnostics.memory(phase: "sha256-read-begin", asset: queueAssetID.uuidString, job: index + 1)
                         case .progress(let bytes): IOSImportDiagnostics.memory(phase: "sha256-progress", asset: queueAssetID.uuidString, job: index + 1, readMiB: Double(bytes) / (1024.0 * 1024.0))
@@ -2078,7 +2080,7 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                         }
                     }
                     #else
-                    return try ContentIdentity.read(exported.url)
+                    return try ContentFingerprintService.hashImmutableStagingFile(at: exported.url)
                     #endif
                 }
                 identity = try await withTaskCancellationHandler { try await hashTask.value } onCancel: { hashTask.cancel() }
@@ -2093,7 +2095,8 @@ final class IOSForegroundImportCoordinator: ObservableObject {
         try Task.checkCancellation()
         guard clientRunGeneration.accepts(clientRunID) else { throw CancellationError() }
         if let reconciliation {
-            let client = IOSReconciliationClient(connection: connection, transport: transport)
+            let client = IOSReconciliationClient(connection: connection, transport: transport,
+                diagnosticSink: IOSReconciliationDiagnostics.sink())
             var decision = precomputedDecision ?? .unverified("Die Prüfung ist fehlgeschlagen oder der Server unterstützt sie nicht.")
             if precomputedDecision == nil {
                 do {
@@ -2124,7 +2127,10 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                     throw CancellationError()
                 case .retry:
                     do {
-                        for folderID in reconciliation.folderIDs { _ = try await client.scan(folderID) }
+                        for folderID in reconciliation.folderIDs {
+                            let scanStatus = try await client.scan(folderID)
+                            guard scanStatus.state == .completed else { throw ReconciliationClientError.scanFailed }
+                        }
                         if let batchRetry {
                             decision = try await batchRetry.decision(for: ticket.assetId)
                         } else {
@@ -2139,7 +2145,7 @@ final class IOSForegroundImportCoordinator: ObservableObject {
                     }
                 }
             }
-            if case .exactMatch = decision {
+            if decision.maySkipUpload {
                 transitionJob(index, to: .reconciliation)
                 return .reconciled
             }
