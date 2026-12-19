@@ -968,6 +968,16 @@ private struct InventoryReviewScreen: View {
     @State private var isChecking = false
     @State private var result: InventoryCheckResult?
     @State private var error: String?
+    @State private var skipExactMatches = false
+    @State private var reconciliationFolders: [ReconciliationFolder] = []
+    @State private var selectedFolderIDs = Set<Int>()
+    @State private var loadingReconciliation = false
+    @State private var showingFolderPicker = false
+    @State private var showingPrivacyNotice = false
+    @State private var folderActionError: String?
+    @State private var deletionConfirmation: ReconciliationDeletionChoice?
+    @State private var deletionKeys: [String: UUID] = [:]
+    @State private var isDeletingReconciliationData = false
     @StateObject private var importer = IOSForegroundImportCoordinator()
     #if DEBUG
     @State private var identityDiagnostics: [PhotoIdentityDiagnostic] = []
@@ -989,6 +999,34 @@ private struct InventoryReviewScreen: View {
                 if let result {
                     LabeledContent("Bereits in Nextcloud", value: "\(result.known)")
                     LabeledContent("Neu", value: "\(result.new)")
+                }
+            }
+            Section("Vorhandene Dateien") {
+                Picker("Abgleich", selection: $skipExactMatches) {
+                    Text("Alle hochladen").tag(false)
+                    Text("Exakte Treffer überspringen").tag(true)
+                }
+                .pickerStyle(.segmented)
+                if skipExactMatches {
+                    Text("Nur eine bestätigte Bytegleichheit darf übersprungen werden. Unsichere Dateien werden erst nach deiner Entscheidung normal hochgeladen.")
+                        .font(.footnote).foregroundStyle(.secondary)
+                    if loadingReconciliation { ProgressView("Vergleichsordner werden geladen …") }
+                    ForEach(reconciliationFolders) { folder in
+                        ReconciliationFolderRow(folder: folder, selected: folderSelectionBinding(folder.folderId), disabled: loadingReconciliation,
+                            refresh: { Task { await refreshFolder(folder.folderId) } },
+                            remove: { Task { await removeFolder(folder.folderId) } },
+                            deleteData: { deletionConfirmation = .folder(folder.folderId) })
+                    }
+                    Button("Vergleichsordner hinzufügen") { showingFolderPicker = true }
+                        .disabled(loadingReconciliation)
+                    if reconciliationFolders.isEmpty && !loadingReconciliation {
+                        Text("Wähle zuerst einen persönlichen Nextcloud-Ordner aus.").font(.footnote).foregroundStyle(.secondary)
+                    }
+                    if let folderActionError { Text(folderActionError).font(.footnote).foregroundStyle(.red) }
+                    if isDeletingReconciliationData { ProgressView("Abgleichsdaten werden gelöscht …") }
+                    Button("Alle Abgleichsdaten löschen", role: .destructive) { deletionConfirmation = .all }
+                    Text("Dabei werden keine Nextcloud-Dateien und keine normalen Upload-Zuordnungen gelöscht.")
+                        .font(.caption).foregroundStyle(.secondary)
                 }
             }
             Section("Übertragungen") {
@@ -1070,7 +1108,11 @@ private struct InventoryReviewScreen: View {
             if let error { Section { Label(error, systemImage: "exclamationmark.triangle").foregroundStyle(.red) } }
             Section("Import") {
                 let presentation = ImportPresentationPhase.resolve(phase: importer.phase, completed: importer.completed, total: importer.total, isVerifyingCompletedUpload: importer.isVerifyingCompletedUpload)
-                if importer.isWaitingForWiFi {
+                if importer.phase == .scanning {
+                    ProgressView("Vergleichsordner werden vollständig geprüft …")
+                    Text("Der Hintergrundscan kann einige Zeit dauern. Unvollständige Ergebnisse führen niemals automatisch zum Überspringen.")
+                        .font(.body).foregroundStyle(.secondary)
+                } else if importer.isWaitingForWiFi {
                     ProgressView(value: importer.overallProgress) {
                         Text(IOSQuantityLocalization.checked(importer.completed, total: importer.total))
                     }
@@ -1109,9 +1151,9 @@ private struct InventoryReviewScreen: View {
                 }
                 if ImportPresentationPhase.allowsStart(phase: presentation, isRunning: importer.isRunning, hasActiveBackgroundTransfer: false, waitingForWiFi: importer.isWaitingForWiFi) {
                     Button { startImport() } label: {
-                        Label("Fotos & Alben übernehmen", systemImage: "icloud.and.arrow.up")
+                        Label(skipExactMatches ? "Prüfen und übernehmen" : "Fotos & Alben übernehmen", systemImage: "icloud.and.arrow.up")
                     }
-                    .disabled(!ImportPresentationPhase.allowsNewImport(selectionCount: selection.count, canImport: connectionHasConfiguration))
+                    .disabled(!ImportPresentationPhase.allowsNewImport(selectionCount: selection.count, canImport: connectionHasConfiguration) || (skipExactMatches && (selectedFolderIDs.isEmpty || loadingReconciliation)))
                 }
                 if ImportPresentationPhase.showsCancel(isRunning: importer.isRunning, waitingForWiFi: importer.isWaitingForWiFi) {
                     Button("Import abbrechen") { importer.cancel() }
@@ -1138,6 +1180,48 @@ private struct InventoryReviewScreen: View {
         .navigationTitle("Fotos & Videos übertragen")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar { ToolbarItem(placement: .topBarTrailing) { Button("Fertig") { dismiss() } } }
+        .onChange(of: skipExactMatches) { _, enabled in
+            guard enabled else { return }
+            if hasAcceptedPrivacyNotice { Task { await loadReconciliationFolders() } }
+            else { showingPrivacyNotice = true }
+        }
+        .alert("Datenschutzhinweis zum Dateiabgleich", isPresented: $showingPrivacyNotice) {
+            Button("Zustimmen und fortfahren") {
+                UserDefaults.standard.set(true, forKey: privacyNoticeKey)
+                Task { await loadReconciliationFolders() }
+            }
+            Button("Abbrechen", role: .cancel) { skipExactMatches = false }
+        } message: {
+            Text("Für den ausgewählten Modus werden berechtigte Nextcloud-Dateien vollständig gehasht. Das Laden kann iCloud-Originale herunterladen und benötigt vorübergehend Gerätespeicher. Fingerprints und externe Verknüpfungen bleiben bis zu deiner gezielten Löschung gespeichert. Upload-all führt keine zusätzlichen Abgleichsabfragen aus.")
+        }
+        .sheet(isPresented: $showingFolderPicker) {
+            if let client = makeReconciliationClient() {
+                ReconciliationFolderPicker(client: client) { folderID in
+                    Task { await addFolder(folderID) }
+                }
+            }
+        }
+        .confirmationDialog(importer.reconciliationPrompt?.message ?? "Dateien konnten nicht sicher abgeglichen werden.", isPresented: Binding(
+            get: { importer.reconciliationPrompt != nil }, set: { if !$0 && importer.reconciliationPrompt != nil { importer.resolveReconciliationPrompt(.cancel) } }
+        ), titleVisibility: .visible) {
+            Button("Warten/Wiederholen") { importer.resolveReconciliationPrompt(.retry) }
+            Button("Mit Upload fortfahren") { importer.resolveReconciliationPrompt(.upload) }
+            Button("Import abbrechen", role: .cancel) { importer.resolveReconciliationPrompt(.cancel) }
+        } message: {
+            Text("Kein fehlender Treffer wird aus einem alten, unvollständigen oder unklaren Scan abgeleitet. Mit Upload fortfahren lädt nur die ungeklärten Dateien normal hoch.")
+        }
+        .confirmationDialog(deletionConfirmation?.title ?? "Abgleichsdaten löschen?", isPresented: Binding(
+            get: { deletionConfirmation != nil }, set: { if !$0 { deletionConfirmation = nil } }
+        ), titleVisibility: .visible) {
+            Button(deletionConfirmation?.confirmTitle ?? "Löschen", role: .destructive) {
+                let choice = deletionConfirmation
+                deletionConfirmation = nil
+                Task { await deleteReconciliationData(choice) }
+            }
+            Button("Abbrechen", role: .cancel) { deletionConfirmation = nil }
+        } message: {
+            Text(deletionConfirmation?.message ?? "")
+        }
     }
 
     @ViewBuilder
@@ -1193,8 +1277,82 @@ private struct InventoryReviewScreen: View {
         error = nil
         guard let sourceID = connection.parsedSourceId else { error = InventoryCheckError.invalidSourceIdentifier.localizedDescription; return }
         guard let serverConnection = try? connection.makeConnection() else { error = InventoryCheckError.noServerConfiguration.localizedDescription; return }
-        importer.start(selection: selection.assets, library: library, connection: serverConnection, source: PhotoSource(sourceId: sourceID, name: "Apple Photos"), targetRoot: connection.targetDirectory) { identifier in
+        let reconciliation = skipExactMatches ? ReconciliationConfiguration(folderIDs: Array(selectedFolderIDs)) : nil
+        importer.start(selection: selection.assets, library: library, connection: serverConnection, source: PhotoSource(sourceId: sourceID, name: "Apple Photos"), targetRoot: connection.targetDirectory, reconciliation: reconciliation) { identifier in
             selection.deselect(identifier: identifier)
+        }
+    }
+
+    private var privacyNoticeKey: String {
+        "apc.ios.reconciliation.privacy.v1.\(connection.server.lowercased()).\(connection.username.lowercased())"
+    }
+    private var hasAcceptedPrivacyNotice: Bool { UserDefaults.standard.bool(forKey: privacyNoticeKey) }
+
+    private func folderSelectionBinding(_ folderID: Int) -> Binding<Bool> {
+        Binding(get: { selectedFolderIDs.contains(folderID) }, set: { setFolderSelected(folderID, enabled: $0) })
+    }
+
+    private func setFolderSelected(_ folderID: Int, enabled: Bool) {
+        if enabled { selectedFolderIDs.insert(folderID) }
+        else { selectedFolderIDs.remove(folderID) }
+    }
+
+    private func makeReconciliationClient() -> IOSReconciliationClient? {
+        guard let serverConnection = try? connection.makeConnection() else { return nil }
+        return IOSReconciliationClient(connection: serverConnection, transport: NetworkTransport())
+    }
+
+    @MainActor
+    private func loadReconciliationFolders() async {
+        guard let client = makeReconciliationClient() else { folderActionError = "Nextcloud-Verbindung fehlt."; return }
+        loadingReconciliation = true; folderActionError = nil
+        defer { loadingReconciliation = false }
+        do {
+            try await client.requireCapability()
+            reconciliationFolders = try await client.folders()
+            if selectedFolderIDs.isEmpty { selectedFolderIDs = Set(reconciliationFolders.filter(\.isAvailable).map(\.folderId)) }
+        } catch { folderActionError = "Der Server unterstützt den Abgleich nicht oder ist nicht erreichbar." }
+    }
+
+    @MainActor
+    private func addFolder(_ id: Int) async {
+        guard let client = makeReconciliationClient() else { return }
+        do { try await client.addFolder(id); await loadReconciliationFolders(); selectedFolderIDs.insert(id) }
+        catch { folderActionError = "Der Ordner ist nicht verfügbar oder kann nicht gelesen werden." }
+    }
+
+    @MainActor
+    private func removeFolder(_ id: Int) async {
+        guard let client = makeReconciliationClient() else { return }
+        do { try await client.removeFolder(id); selectedFolderIDs.remove(id); await loadReconciliationFolders() }
+        catch { folderActionError = "Der Ordner konnte nicht aus der Auswahl entfernt werden." }
+    }
+
+    @MainActor
+    private func refreshFolder(_ id: Int) async {
+        guard let client = makeReconciliationClient() else { return }
+        loadingReconciliation = true; folderActionError = nil
+        defer { loadingReconciliation = false }
+        do { _ = try await client.scan(id); reconciliationFolders = try await client.folders() }
+        catch { folderActionError = "Der vollständige Scan konnte nicht gestartet oder gelesen werden." }
+    }
+
+    @MainActor
+    private func deleteReconciliationData(_ choice: ReconciliationDeletionChoice?) async {
+        guard let choice, let client = makeReconciliationClient() else { return }
+        let key = choice.scopeKey
+        let idempotencyKey = deletionKeys[key] ?? UUID()
+        deletionKeys[key] = idempotencyKey
+        isDeletingReconciliationData = true
+        folderActionError = nil
+        defer { isDeletingReconciliationData = false }
+        do {
+            try await client.deleteData(folderID: choice.folderID, idempotencyKey: idempotencyKey)
+            deletionKeys.removeValue(forKey: key)
+            if choice.folderID == nil { selectedFolderIDs.removeAll() }
+            await loadReconciliationFolders()
+        } catch {
+            folderActionError = "Der Löschauftrag ist noch nicht bestätigt. Erneutes Tippen wiederholt denselben Auftrag sicher."
         }
     }
 
@@ -1217,4 +1375,97 @@ private struct InventoryReviewScreen: View {
         }
     }
     #endif
+}
+
+private struct ReconciliationFolderPicker: View {
+    @Environment(\.dismiss) private var dismiss
+    let client: IOSReconciliationClient
+    let onSelect: (Int) -> Void
+    @State private var path = ""
+    @State private var current: DAVSelectableFolder?
+    @State private var children: [DAVSelectableFolder] = []
+    @State private var isLoading = false
+    @State private var error: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                if let current {
+                    Button("Diesen Ordner hinzufügen: \(current.name)") { onSelect(current.folderID); dismiss() }
+                        .font(.headline)
+                }
+                ForEach(children) { folder in
+                    Button {
+                        path = folder.relativePath
+                        Task { await load() }
+                    } label: {
+                        Label(folder.name, systemImage: "folder")
+                    }
+                }
+                if isLoading { ProgressView("Nextcloud-Ordner werden geladen …") }
+                if let error { Text(error).foregroundStyle(.red) }
+            }
+            .navigationTitle(current?.name ?? "Nextcloud-Ordner")
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) { Button("Schließen") { dismiss() } }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button("Zurück") {
+                        path = path.split(separator: "/").dropLast().joined(separator: "/")
+                        Task { await load() }
+                    }.disabled(path.isEmpty)
+                }
+            }
+            .task { await load() }
+        }
+    }
+
+    @MainActor private func load() async {
+        isLoading = true; error = nil
+        defer { isLoading = false }
+        do { let result = try await client.selectableFolders(at: path); current = result.current; children = result.children }
+        catch { self.error = "Die Ordnerliste konnte nicht geladen werden." }
+    }
+}
+
+private struct ReconciliationFolderRow: View {
+    let folder: ReconciliationFolder
+    @Binding var selected: Bool
+    let disabled: Bool
+    let refresh: () -> Void
+    let remove: () -> Void
+    let deleteData: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Toggle(folder.displayName ?? "Nicht verfügbarer Ordner", isOn: $selected)
+            if let lastScan = folder.lastCompleteDate {
+                let expiry = lastScan.addingTimeInterval(86_400)
+                Text("Letzter vollständiger Scan: \(lastScan.formatted(date: .abbreviated, time: .shortened)) · gültig bis \(expiry.formatted(date: .abbreviated, time: .shortened))")
+                    .font(.caption).foregroundColor(folder.isNegativeCoverageFresh ? Color.secondary : Color.orange)
+            } else {
+                Text("Noch kein vollständiger Fingerprint-Scan.").font(.caption).foregroundStyle(.orange)
+            }
+            if !folder.isNegativeCoverageFresh {
+                Text("Fehlende Treffer sind bis zu einem vollständigen, aktuellen Scan unsicher.").font(.caption).foregroundStyle(.orange)
+            }
+            Button("Jetzt vollständig prüfen", action: refresh).font(.caption).disabled(!folder.isAvailable || disabled)
+            Button("Daten dieses Ordners löschen", role: .destructive, action: deleteData).font(.caption).disabled(disabled)
+        }
+        .swipeActions { Button("Entfernen", role: .destructive, action: remove) }
+    }
+}
+
+private enum ReconciliationDeletionChoice {
+    case folder(Int)
+    case all
+    var folderID: Int? {
+        switch self { case .folder(let id): return id; case .all: return nil }
+    }
+    var scopeKey: String { folderID.map { "folder:\($0)" } ?? "all" }
+    var title: String { folderID == nil ? "Alle Abgleichsdaten löschen?" : "Ordnerdaten löschen?" }
+    var confirmTitle: String { folderID == nil ? "Alle Daten löschen" : "Ordnerdaten löschen" }
+    var message: String {
+        if folderID == nil { return "Alle Fingerprints und externen Verknüpfungen werden entfernt; gespeicherte Vergleichsordner werden abgemeldet. Upload-Dateien und normale Upload-Zuordnungen bleiben erhalten." }
+        return "Fingerprints und externe Verknüpfungen dieses Ordners werden entfernt. Der Vergleichsordner bleibt gespeichert. Upload-Dateien und normale Upload-Zuordnungen bleiben erhalten."
+    }
 }

@@ -1076,6 +1076,48 @@ final class IOSCoreFlowTests: XCTestCase {
         XCTAssertNotNil(reply.assets[1].upload)
     }
 
+    func testReconciliationOnlySkipsConfirmedExactLinkedMatch() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        let transport = SequenceReconciliationTransport(responses: [Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"match","reason":"exact_match","linked":true,"coverage":{"folders":[{"folderId":1,"state":"complete-current"}]}}]}"#.utf8)])
+        let client = IOSReconciliationClient(connection: connection, transport: transport)
+        let result = try await client.reconcile(sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", assetID: "7", uploadID: "ticket", bytes: 3, sha256: String(repeating: "a", count: 64), folderIDs: [1])
+        XCTAssertEqual(result, .exactMatch)
+    }
+
+    func testReconciliationNoMatchRequiresEveryFolderCompleteAndCurrent() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        let complete = Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"no_match","reason":"no_exact_match","coverage":{"folders":[{"folderId":1,"state":"complete-current"}]}}]}"#.utf8)
+        let stale = Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"no_match","reason":"no_exact_match","coverage":{"folders":[{"folderId":1,"state":"complete-current"},{"folderId":2,"state":"incomplete"}]}}]}"#.utf8)
+        let first = try await IOSReconciliationClient(connection: connection, transport: SequenceReconciliationTransport(responses: [complete]))
+            .reconcile(sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", assetID: "7", uploadID: "ticket", bytes: 3, sha256: String(repeating: "a", count: 64), folderIDs: [1])
+        let second = try await IOSReconciliationClient(connection: connection, transport: SequenceReconciliationTransport(responses: [stale]))
+            .reconcile(sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", assetID: "7", uploadID: "ticket", bytes: 3, sha256: String(repeating: "a", count: 64), folderIDs: [1, 2])
+        XCTAssertEqual(first, .upload)
+        guard case .unverified = second else { return XCTFail("incomplete coverage must be unverified") }
+    }
+
+    func testReconciliationTransportRetryUsesSameIdempotencyKey() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        let response = Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"match","reason":"exact_match","linked":true,"coverage":{"folders":[{"folderId":1,"state":"complete-current"}]}}]}"#.utf8)
+        let transport = SequenceReconciliationTransport(responses: [response], failuresBeforeSuccess: 1)
+        let result = try await IOSReconciliationClient(connection: connection, transport: transport).reconcile(
+            sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", assetID: "7", uploadID: "ticket", bytes: 3,
+            sha256: String(repeating: "a", count: 64), folderIDs: [1], idempotencyKey: UUID(uuidString: "550e8400-e29b-41d4-a716-446655440002")!)
+        XCTAssertEqual(result, .exactMatch)
+        let captured = await transport.capturedKeys()
+        XCTAssertEqual(captured.count, 2)
+        XCTAssertEqual(captured[0], captured[1])
+    }
+
+    func testMalformedOrUnverifiedReconciliationNeverSkips() async throws {
+        let connection = try ConnectorConnection(server: "https://example.test", user: "user", password: "secret")
+        for response in [Data("{}".utf8), Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"match","reason":"exact_match","linked":false}]}"#.utf8), Data(#"{"protocol":1,"results":[{"assetId":"7","decision":"unverified","reason":"catalog_expired"}]}"#.utf8)] {
+            let result = try await IOSReconciliationClient(connection: connection, transport: SequenceReconciliationTransport(responses: [response]))
+                .reconcile(sourceID: "550e8400-e29b-41d4-a716-446655440000", runID: "550e8400-e29b-41d4-a716-446655440001", assetID: "7", uploadID: "ticket", bytes: 3, sha256: String(repeating: "a", count: 64), folderIDs: [1])
+            guard case .unverified = result else { return XCTFail("invalid response must not skip") }
+        }
+    }
+
     func testConnectionStateMapsConfigurationErrors() {
         XCTAssertEqual(IOSConnectionState.notTested.title, "Konfiguriert – noch nicht geprüft")
         XCTAssertEqual(IOSConnectionState(validation: .authenticationFailed), .authenticationFailed)
@@ -1514,4 +1556,24 @@ private actor RecordingAlbumTransport: DAVTransport {
         requests.append(Request(path: request.url?.path ?? "", body: String(data: request.httpBody ?? Data(), encoding: .utf8) ?? "", file: file != nil))
         return DAVResponse(status: 200, data: Data(#"{"albums":[],"count":0}"#.utf8))
     }
+}
+
+private actor SequenceReconciliationTransport: DAVTransport {
+    private var responses: [Data]
+    private var failuresRemaining: Int
+    private var keys: [String] = []
+    init(responses: [Data], failuresBeforeSuccess: Int = 0) {
+        self.responses = responses
+        failuresRemaining = failuresBeforeSuccess
+    }
+    func send(_ request: URLRequest, file: URL?) async throws -> DAVResponse {
+        keys.append(request.value(forHTTPHeaderField: "Idempotency-Key") ?? "")
+        if failuresRemaining > 0 {
+            failuresRemaining -= 1
+            throw URLError(.timedOut)
+        }
+        let data = responses.isEmpty ? Data("{}".utf8) : responses.removeFirst()
+        return DAVResponse(status: 200, data: data, headers: ["Content-Type": "application/json"])
+    }
+    func capturedKeys() -> [String] { keys }
 }
